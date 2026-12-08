@@ -1,0 +1,5 @@
+# Split the app into a native shell and a portable brain
+
+`kibitz` is two processes talking over local IPC, not one monolithic app: a native **shell** (Swift, macOS-only) owns everything inherently OS-specific — screen/window capture, focused-app and active-browser-URL detection, the floating chat bubble UI, mic input, and TTS playback — while a portable **brain** owns everything that isn't: the allowlist, the speak/stay-silent decision, conversation and pacing state, and all LLM provider calls.
+
+We chose this over a single Swift app because the user wants both future Windows/Linux portability and freedom to swap LLM providers (Anthropic/OpenAI/Google/etc.). Swift has no real Windows story and only experimental Linux support, so keeping the brain in a portable language means a future OS port only requires writing a new shell against the same IPC contract — the provider logic and conversation behavior carry over untouched. The cost is the added complexity of a second process and an IPC boundary, accepted deliberately for that portability.
