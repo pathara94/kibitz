@@ -28,10 +28,11 @@ Every message is a JSON object with at least a `"type"` field naming the message
 | --- | --- | --- | --- |
 | `ping` | Shell → Brain | `{"type": "ping"}` | Liveness/transport check. |
 | `pong` | Brain → Shell | `{"type": "pong"}` | Reply to `ping`. |
+| `user_reply` | Shell → Brain | `{"type": "user_reply", "transcript": "<final speech-to-text transcript>"}` | Sent by ticket [#10](https://github.com/pathara94/kibitz/issues/10)'s double-tap-Fn voice input once the Speech framework reports a final (non-partial) transcript. Per `kibitz-v0-spec.md`'s Cadence defaults, receiving this is *intended* to clear the Brain's Cooldown via `JudgeLoop.on_reply()` — **not yet wired as of ticket #10**: the Brain's `handle_one_message` doesn't yet dispatch `user_reply` to `JudgeLoop.on_reply()`, so sending this message currently has no effect on Cooldown until a later ticket connects it. Built by the pure `KibitzVoice.UserReplyMessage.build(transcript:)` in `shell/Sources/KibitzVoice/UserReplyMessage.swift`. |
 
-Later tickets will add the messages already anticipated in `kibitz-v0-spec.md` (`glance_request`/`glance_result`, `speak`, `user_reply`, `settings_update`, `provider_status`) — each should get its own row here, with its exact field shape, when the ticket that implements it lands. This file is the place that table grows, not the feature spec.
+Later tickets will add the messages already anticipated in `kibitz-v0-spec.md` (`glance_request`/`glance_result`, `speak`, `settings_update`, `provider_status`) — each should get its own row here, with its exact field shape, when the ticket that implements it lands. This file is the place that table grows, not the feature spec.
 
 ## Implementations
 
 - **Brain (Python):** `brain/src/kibitz_brain/ipc.py` (`NDJSONConnection`, `BrainServer`, `ConnectionClosed`, `handle_one_message`); process entry point `brain/src/kibitz_brain/main.py`.
-- **Shell (Swift):** `shell/Sources/KibitzIPC/` (`NDJSONConnection`, `Client`, `ConnectionClosed`); process entry point `shell/Sources/kibitz-shell/main.swift`.
+- **Shell (Swift):** `shell/Sources/KibitzIPC/` (`NDJSONConnection`, `Client`, `ConnectionClosed`); process entry point `shell/Sources/kibitz-shell/main.swift`. The `user_reply` message is built by `shell/Sources/KibitzVoice/UserReplyMessage.swift` and sent from `shell/Sources/kibitz-voice-input/main.swift`.
