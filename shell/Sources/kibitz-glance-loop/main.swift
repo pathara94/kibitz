@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Foundation
 
 import KibitzAllowlist
@@ -25,7 +26,8 @@ import KibitzIPC
 ///  - `ReplyListener` (below) runs a dedicated background `Thread` doing a
 ///    blocking read loop, only ever calling `.receive()`, and on a `speak`
 ///    message updates the shared `ChatBubbleState` (`KibitzChat`, ticket
-///    #8's seam 3) and the real `ChatBubblePanel` it drives.
+///    #8's seam 3), the real `ChatBubblePanel` it drives, and (ticket #9)
+///    the real `Speaker` that reads the same decided message aloud.
 ///
 /// A `silence` outcome never produces a `speak` message at all (the Brain's
 /// `JudgeLoop.on_glance` already guarantees this), and Cooldown is enforced
@@ -90,6 +92,46 @@ final class ChatBubblePanel {
     func show(_ message: ChatBubbleMessage) {
         label.stringValue = message.text
         panel.orderFrontRegardless()
+    }
+}
+
+// MARK: - Speaker (thin AVSpeechSynthesizer glue over KibitzChat's pure seam)
+
+/// Reads a decided `ChatBubbleMessage` aloud via the native macOS TTS voice
+/// (ticket #9). The text spoken is whatever `SpeechUtteranceContent.decide`
+/// (the pure seam in `KibitzChat/SpeechUtterance.swift`) returns for the
+/// same decided message `ChatBubblePanel.show` is given -- display and
+/// speech both derive from one shared source, per the ticket's "spoken
+/// audio and chat-bubble text match" acceptance criterion.
+///
+/// Design choice (ticket #9): `ChatBubbleState.apply` (ticket #8) already
+/// enforces "replace, never queue" for the *display* -- at most one message
+/// is ever current. Speech mirrors that rather than relying on
+/// `AVSpeechSynthesizer`'s own default queuing behavior: `speak` below
+/// calls `stopSpeaking(at: .immediate)` before enqueuing the new utterance,
+/// so a rapid run of outcomes never leaves speech lagging behind a
+/// since-replaced chat bubble, nor overlapping/garbling two utterances at
+/// once (the ticket's "don't overlap or garble" criterion) -- consistent
+/// with the display's own "only one message at a time" semantics rather
+/// than diverging from them.
+///
+/// Thin, untested OS/hardware glue around that pure seam, consistent with
+/// kibitz-v0-spec.md's Shell seam ("Real ... TTS/STT playback are treated
+/// as thin, untested OS glue") and this project's precedent
+/// (`kibitz-voice-input/main.swift`'s real `AVAudioEngine`/`SFSpeechRecognizer`
+/// use).
+@MainActor
+final class Speaker {
+    private let synthesizer = AVSpeechSynthesizer()
+
+    /// Speaks `message`'s text aloud, interrupting any utterance already in
+    /// progress so speech never overlaps or falls behind the chat bubble.
+    func speak(_ message: ChatBubbleMessage) {
+        let text = SpeechUtteranceContent.decide(from: message)
+        synthesizer.stopSpeaking(at: .immediate)
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: nil) // system default voice, per v0 scope
+        synthesizer.speak(utterance)
     }
 }
 
@@ -161,18 +203,21 @@ final class GlanceScheduler {
 /// Runs a blocking `connection.receive()` loop on a dedicated background
 /// thread -- the only thread that ever calls `.receive()` on this
 /// connection -- and on a `speak` message, updates `ChatBubbleState` and
-/// (back on the main actor) the real `ChatBubblePanel`. Any other message
-/// type is ignored, per ticket #8's scope (a future type, e.g.
-/// `provider_status`, may get its own handling later).
+/// (back on the main actor) the real `ChatBubblePanel` and (ticket #9) the
+/// real `Speaker`, from that same decided message. Any other message type
+/// is ignored, per ticket #8's scope (a future type, e.g. `provider_status`,
+/// may get its own handling later).
 final class ReplyListener {
     private let connection: NDJSONConnection
     private let chatState: ChatBubbleState
     private let panel: ChatBubblePanel
+    private let speaker: Speaker
 
-    init(connection: NDJSONConnection, chatState: ChatBubbleState, panel: ChatBubblePanel) {
+    init(connection: NDJSONConnection, chatState: ChatBubbleState, panel: ChatBubblePanel, speaker: Speaker) {
         self.connection = connection
         self.chatState = chatState
         self.panel = panel
+        self.speaker = speaker
     }
 
     func start() {
@@ -200,8 +245,10 @@ final class ReplyListener {
                 continue
             }
             let panel = self.panel
+            let speaker = self.speaker
             Task { @MainActor in
                 panel.show(decided)
+                speaker.speak(decided)
             }
         }
     }
@@ -214,6 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var scheduler: GlanceScheduler?
     private var listener: ReplyListener?
     private var panel: ChatBubblePanel?
+    private var speaker: Speaker?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let defaultAllowlistPath = NSHomeDirectory() + "/.kibitz/allowlist.yaml"
@@ -242,8 +290,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let chatState = ChatBubbleState()
         let panel = ChatBubblePanel()
         self.panel = panel
+        let speaker = Speaker()
+        self.speaker = speaker
 
-        let listener = ReplyListener(connection: connection, chatState: chatState, panel: panel)
+        let listener = ReplyListener(connection: connection, chatState: chatState, panel: panel, speaker: speaker)
         listener.start()
         self.listener = listener
 
