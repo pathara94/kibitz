@@ -1,4 +1,5 @@
 import argparse
+import logging
 import os
 
 from kibitz_brain.ipc import BrainServer, ConnectionClosed, handle_one_message
@@ -23,6 +24,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="kibitz Brain")
     parser.add_argument("--socket", default=DEFAULT_SOCKET_PATH)
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     serve_forever(args.socket)
 
 

@@ -28,10 +28,11 @@ Every message is a JSON object with at least a `"type"` field naming the message
 | --- | --- | --- | --- |
 | `ping` | Shell → Brain | `{"type": "ping"}` | Liveness/transport check. |
 | `pong` | Brain → Shell | `{"type": "pong"}` | Reply to `ping`. |
+| `glance` | Shell → Brain | `{"type": "glance", "identity": {"kind": "app", "bundle_id": "..."}` or `{"kind": "site", "browser": "...", "url": "..."}, "image_base64": "<base64-encoded PNG bytes>"}` | A real screenshot of the focused window, sent only after the Shell's capture gate (ticket #3) has already allowed the current `Focus` — the Shell never captures or sends on `.blocked`. `identity` mirrors the matched `Focus` case (`app`/`site`) so the Brain can log/judge against the same identity the gate matched on. NDJSON is one JSON object of text per line, so the raw image bytes can't travel unencoded; they're base64-encoded inline here rather than given a second, binary transport mode, at the cost of ~33% size overhead versus raw bytes — acceptable for v0's one local screenshot per Glance. The Brain (ticket #5) only logs identity + decoded image size for now; no `glance_result` reply is sent back over this message (that pairing is `glance_request`/`glance_result`, not yet implemented — see below). |
 
 Later tickets will add the messages already anticipated in `kibitz-v0-spec.md` (`glance_request`/`glance_result`, `speak`, `user_reply`, `settings_update`, `provider_status`) — each should get its own row here, with its exact field shape, when the ticket that implements it lands. This file is the place that table grows, not the feature spec.
 
 ## Implementations
 
-- **Brain (Python):** `brain/src/kibitz_brain/ipc.py` (`NDJSONConnection`, `BrainServer`, `ConnectionClosed`, `handle_one_message`); process entry point `brain/src/kibitz_brain/main.py`.
-- **Shell (Swift):** `shell/Sources/KibitzIPC/` (`NDJSONConnection`, `Client`, `ConnectionClosed`); process entry point `shell/Sources/kibitz-shell/main.swift`.
+- **Brain (Python):** `brain/src/kibitz_brain/ipc.py` (`NDJSONConnection`, `BrainServer`, `ConnectionClosed`, `handle_one_message`, `summarize_glance`); process entry point `brain/src/kibitz_brain/main.py`.
+- **Shell (Swift):** `shell/Sources/KibitzIPC/` (`NDJSONConnection`, `Client`, `ConnectionClosed`); process entry point `shell/Sources/kibitz-shell/main.swift`. The `glance` message is built by `shell/Sources/KibitzGlance/` (`CaptureGate`, `GlanceMessage`) and sent by the one-shot `shell/Sources/kibitz-glance-check/main.swift`, which also owns the real `ScreenCaptureKit` capture call.
