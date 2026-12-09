@@ -1,0 +1,9 @@
+# Swift
+shell/.build/
+shell/.swiftpm/
+
+# Python
+brain/.venv/
+brain/__pycache__/
+brain/**/__pycache__/
+brain/*.egg-info/

@@ -1,0 +1,37 @@
+# Shell↔Brain IPC protocol
+
+Established by ticket [#2](https://github.com/pathara94/kibitz/issues/2) (Shell↔Brain IPC skeleton). Future tickets that add new message types should follow this framing rather than inventing a new one.
+
+## Transport
+
+A local Unix domain socket. The Brain binds and listens; the Shell connects as a client.
+
+- **Socket path:** `~/.kibitz/run/kibitz.sock` by default (overridable via `--socket` on the Brain, or a path argument on the Shell).
+- **Socket permissions / trust boundary:** per `kibitz-v0-spec.md`'s Risks & Mitigations, this should be `0600` under the user's own runtime directory. Not yet enforced by this skeleton — the directory is created with default permissions; tightening this is follow-up work, not part of ticket #2's acceptance criteria.
+- **Reconnection:** the Brain's accept loop re-accepts a new client after the previous one disconnects (`ConnectionClosed`), without needing to be restarted. The Shell retries connecting with a fixed short backoff if the Brain isn't reachable yet.
+
+## Framing
+
+Newline-delimited JSON (NDJSON): each message is exactly one JSON object, UTF-8 encoded, followed by a single `\n`. No length prefix, no batching multiple objects per line.
+
+```
+{"type": "ping"}\n
+```
+
+A reader (`NDJSONConnection` on both sides) buffers bytes until it sees a `\n`, then parses everything before it as one JSON object. Receiving 0 bytes from the socket (peer closed) raises/throws `ConnectionClosed` — callers should treat this as "reconnect," not a crash.
+
+Every message is a JSON object with at least a `"type"` field naming the message.
+
+## Messages defined so far
+
+| `type` | Direction | Shape | Meaning |
+| --- | --- | --- | --- |
+| `ping` | Shell → Brain | `{"type": "ping"}` | Liveness/transport check. |
+| `pong` | Brain → Shell | `{"type": "pong"}` | Reply to `ping`. |
+
+Later tickets will add the messages already anticipated in `kibitz-v0-spec.md` (`glance_request`/`glance_result`, `speak`, `user_reply`, `settings_update`, `provider_status`) — each should get its own row here, with its exact field shape, when the ticket that implements it lands. This file is the place that table grows, not the feature spec.
+
+## Implementations
+
+- **Brain (Python):** `brain/src/kibitz_brain/ipc.py` (`NDJSONConnection`, `BrainServer`, `ConnectionClosed`, `handle_one_message`); process entry point `brain/src/kibitz_brain/main.py`.
+- **Shell (Swift):** `shell/Sources/KibitzIPC/` (`NDJSONConnection`, `Client`, `ConnectionClosed`); process entry point `shell/Sources/kibitz-shell/main.swift`.
