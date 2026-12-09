@@ -32,6 +32,7 @@ is set in the environment.
 
 import base64
 import json
+import logging
 import os
 import re
 import urllib.error
@@ -39,14 +40,16 @@ import urllib.request
 
 from kibitz_brain.orchestrator import SILENCE, JudgeResult
 
+logger = logging.getLogger(__name__)
+
 # NOTE: Gemini model ids/aliases are retired by Google on their own schedule
-# (e.g. gemini-1.5-flash's "-002" target was retired 2025-09-24) and this
-# sandboxed environment has no network access to confirm which Flash model
-# id is current as of integration time. A human verifying ticket #7's
-# acceptance criterion #1 against a real API key MUST first check
-# https://ai.google.dev/gemini-api/docs/models for the current Gemini Flash
-# free-tier model id and update GEMINI_MODEL below if it has changed.
-GEMINI_MODEL = "gemini-2.5-flash"
+# (e.g. gemini-1.5-flash's "-002" target was retired 2025-09-24; as of
+# 2026-12-09, gemini-2.5-flash itself returns HTTP 404 "no longer available
+# to new users", with the live API's own error response naming
+# gemini-3.5-flash-lite as its replacement). If this ever 404s again, check
+# https://ai.google.dev/gemini-api/docs/models for the current Flash
+# free-tier model id and update GEMINI_MODEL below.
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 
 # See the module docstring above for the full prompt/response contract.
@@ -191,12 +194,26 @@ class GeminiFlashProvider:
         headers = {"Content-Type": "application/json", "x-goog-api-key": self._api_key}
         try:
             response = self._http_post(GEMINI_API_URL, body, headers)
-        except Exception:
+        except Exception as exc:
+            # Logged distinctly from a genuine model-judged silence (per
+            # kibitz-v0-spec.md's Provider quota risk mitigation: "a
+            # provider error is tracked distinctly from a judged
+            # silence") -- without this, a network failure and "Gemini
+            # found nothing worth saying" were indistinguishable from the
+            # Brain's log output, which made ticket #7/#8's "never raises"
+            # guarantee indistinguishable from a silently broken provider.
+            logger.warning("judge: request to Gemini failed: %r", exc)
             return JudgeResult(SILENCE, "")
         if response.status_code != 200:
+            try:
+                error_body = response.json()
+            except Exception:
+                error_body = "<unparseable body>"
+            logger.warning("judge: Gemini returned HTTP %d: %s", response.status_code, error_body)
             return JudgeResult(SILENCE, "")
         try:
             response_body = response.json()
-        except Exception:
+        except Exception as exc:
+            logger.warning("judge: could not parse Gemini response body as JSON: %r", exc)
             return JudgeResult(SILENCE, "")
         return parse_judge_response(response_body)
