@@ -5,14 +5,15 @@ import KibitzSettings
 
 /// The floating icon status indicator (ticket #6, revised in commit
 /// 4afc25b to an actual on-screen floating `NSPanel` rather than a
-/// menu-bar `NSStatusItem`). Polls the focused app/site on a short timer
-/// via the shared `KibitzFocus.FocusDetection`, runs it through the pure
+/// menu-bar `NSStatusItem`, and in ticket #14 to a draggable, position-
+/// persisting one). Polls the focused app/site on a short timer via the
+/// shared `KibitzFocus.FocusDetection`, runs it through the pure
 /// `AllowlistMatch`/`IconState` seam the tests exercise, and updates the
 /// icon accordingly -- entirely Shell-local, no Brain round-trip.
 @MainActor
 final class FloatingIconController {
     private let panel: NSPanel
-    private let button: NSButton
+    private let button: DraggableIconButton
     private let allowlist: [AllowlistEntry]
     private let sharedSettings: SharedSettings
     private var timer: Timer?
@@ -42,20 +43,53 @@ final class FloatingIconController {
         panel.backgroundColor = .clear
         panel.isReleasedWhenClosed = false
 
-        button = NSButton(frame: NSRect(origin: .zero, size: size))
+        button = DraggableIconButton(frame: NSRect(origin: .zero, size: size))
         button.isBordered = false
         button.imageScaling = .scaleProportionallyUpOrDown
         panel.contentView?.addSubview(button)
 
-        // Bottom-right corner: `ChatBubblePanel` claims the top-right
-        // corner, so the two floating windows never overlap.
-        if let screenFrame = NSScreen.main?.visibleFrame {
-            let origin = NSPoint(x: screenFrame.maxX - size.width - 24, y: screenFrame.minY + 24)
-            panel.setFrameOrigin(origin)
-        }
+        // Ticket #14: restore wherever the user last dragged the icon to,
+        // falling back to the historical bottom-right corner (`ChatBubblePanel`
+        // claims the top-right corner, so the two floating windows never
+        // overlap) if it's never been dragged, or the saved file is
+        // missing/corrupt (`IconPositionStore.load`'s fail-safe `nil`).
+        // Either way, clamp to the *current* screen so a position saved
+        // under a since-disconnected external monitor can't strand the
+        // icon somewhere this screen can never show it.
+        let restoredPosition = IconPositionStore.load(from: IconPositionStore.defaultPath)
+        let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(origin: .zero, size: size)
+        let position = (restoredPosition ?? Self.defaultPosition(iconSize: size, visibleFrame: visibleFrame))
+            .clamped(to: visibleFrame, iconSize: size)
+        panel.setFrameOrigin(NSPoint(x: position.x, y: position.y))
 
         button.target = self
         button.action = #selector(iconClicked)
+        button.onDragEnd = { [weak self] in self?.persistCurrentPosition() }
+    }
+
+    /// The historical hardcoded bottom-right-corner placement, kept as the
+    /// fallback for a first run (or a corrupt/missing position file) --
+    /// see `IconPositionStore`'s doc comment on why that fallback lives
+    /// here rather than in the store itself.
+    private static func defaultPosition(iconSize: NSSize, visibleFrame: NSRect) -> IconPosition {
+        IconPosition(x: visibleFrame.maxX - iconSize.width - 24, y: visibleFrame.minY + 24)
+    }
+
+    /// Persists the panel's current frame origin whenever a drag ends
+    /// (`DraggableIconButton.onDragEnd`) -- the mechanism behind this
+    /// ticket's "dragged position persists across restarts" acceptance
+    /// criterion. Deliberately saves the exact position the user dragged
+    /// to, unclamped: clamping only applies to a position *restored* from
+    /// a possibly-stale screen arrangement (see `init`), not to a position
+    /// the user just placed under the current one.
+    private func persistCurrentPosition() {
+        let origin = panel.frame.origin
+        let position = IconPosition(x: origin.x, y: origin.y)
+        do {
+            try IconPositionStore.save(position, to: IconPositionStore.defaultPath)
+        } catch {
+            print("kibitz: could not save the floating icon's position: \(error)")
+        }
     }
 
     /// Orders the icon on screen.
