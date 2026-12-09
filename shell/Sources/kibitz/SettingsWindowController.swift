@@ -2,26 +2,26 @@ import AppKit
 import KibitzSettings
 
 /// The settings panel (ticket #13), reachable from the floating icon's
-/// menu via "Settings…" (see `MenuBarController`). Lets the user tune the
-/// glance-interval bounds, cooldown duration, and mic-activation mode.
+/// menu via "Settings…" (see `FloatingIconController`). Lets the user tune
+/// the glance-interval bounds, cooldown duration, and mic-activation mode.
 ///
-/// Every control writes through `SettingsStore` to the shared
-/// `~/.kibitz/settings.json` immediately on change (on end-of-editing for
-/// the two numeric fields, on click for the mic-activation segmented
-/// control) -- that write-through is the whole cross-process propagation
-/// mechanism (see this ticket's report): `kibitz-glance-loop` and
-/// `kibitz-voice-input` each poll the same file on their own short timers
-/// and pick the new value up without this window, or either of those
-/// other two processes, needing to restart.
+/// Every control writes through `SharedSettings.update` immediately on
+/// change (on end-of-editing for the two numeric fields, on click for the
+/// mic-activation segmented control). Since ticket #16 unified the three
+/// Shell executables into one process, that single call both persists to
+/// `~/.kibitz/settings.json` (so the choice survives a restart) and
+/// notifies the glance scheduler and mic-activation controller
+/// synchronously -- no separate per-process poll to wait out, unlike the
+/// pre-#16 three-process design this replaces.
 ///
 /// Thin AppKit glue around `KibitzSettings`'s tested `Settings`/
-/// `SettingsStore` seam -- real `NSWindow`/`NSTextField`/`NSSegmentedControl`
-/// interaction isn't unit-tested, consistent with this project's Shell-seam
-/// precedent (kibitz-v0-spec.md: "Real ... are treated as thin, untested
-/// OS glue").
+/// `SettingsStore`/`SharedSettings` seams -- real `NSWindow`/`NSTextField`/
+/// `NSSegmentedControl` interaction isn't unit-tested, consistent with
+/// this project's Shell-seam precedent (kibitz-v0-spec.md: "Real ... are
+/// treated as thin, untested OS glue").
 @MainActor
 final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
-    private let settingsPath: String
+    private let sharedSettings: SharedSettings
     private var settings: Settings
 
     private let minIntervalField = NSTextField()
@@ -29,9 +29,9 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     private let cooldownField = NSTextField()
     private let micModeControl = NSSegmentedControl()
 
-    init(settingsPath: String = SettingsStore.defaultPath) {
-        self.settingsPath = settingsPath
-        self.settings = SettingsStore.load(from: settingsPath)
+    init(sharedSettings: SharedSettings) {
+        self.sharedSettings = sharedSettings
+        self.settings = sharedSettings.current
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 340, height: 230),
@@ -52,11 +52,11 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         fatalError("SettingsWindowController does not support NSCoder")
     }
 
-    /// Re-reads the settings file (in case another process -- or this
-    /// window, left open from before -- wrote a change) and shows the
-    /// window, bringing it and the app to the front.
+    /// Re-reads the current in-memory settings (in case this window, left
+    /// open from before, is stale) and shows the window, bringing it and
+    /// the app to the front.
     func show() {
-        settings = SettingsStore.load(from: settingsPath)
+        settings = sharedSettings.current
         applySettingsToControls()
         window?.center()
         window?.makeKeyAndOrderFront(nil)
@@ -142,14 +142,15 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         }
     }
 
-    /// Writes `settings` through `SettingsStore` immediately -- the
-    /// mechanism other processes pick up (see file header).
+    /// Writes `settings` through `SharedSettings.update` immediately --
+    /// persists to disk and notifies every in-process subscriber (see file
+    /// header).
     private func persist() {
         do {
-            try SettingsStore.save(settings, to: settingsPath)
-            print("kibitz-menubar: saved settings to \(settingsPath)")
+            try sharedSettings.update(settings)
+            print("kibitz: saved settings")
         } catch {
-            print("kibitz-menubar: failed to save settings: \(error)")
+            print("kibitz: failed to save settings: \(error)")
         }
     }
 

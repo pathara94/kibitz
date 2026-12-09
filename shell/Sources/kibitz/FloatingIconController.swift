@@ -1,27 +1,20 @@
 import AppKit
-import Foundation
 import KibitzAllowlist
 import KibitzFocus
 import KibitzSettings
 
-/// The floating icon status indicator (ticket #6; revised to match
-/// kibitz-v0-spec.md's actual "floating icon" wording -- a small icon that
-/// floats on top of the desktop, like `kibitz-glance-loop`'s
-/// `ChatBubblePanel`, not an `NSStatusItem` tucked into the system menu
-/// bar). Polls the focused app/site on a short timer via the shared
-/// `KibitzFocus.FocusDetection` (NSWorkspace + AppleScript, ADR 0003, also
-/// used by `kibitz-gate-check`), runs it through the same pure
+/// The floating icon status indicator (ticket #6, revised in commit
+/// 4afc25b to an actual on-screen floating `NSPanel` rather than a
+/// menu-bar `NSStatusItem`). Polls the focused app/site on a short timer
+/// via the shared `KibitzFocus.FocusDetection`, runs it through the pure
 /// `AllowlistMatch`/`IconState` seam the tests exercise, and updates the
-/// icon accordingly — entirely Shell-local, no Brain round-trip. Unlike
-/// `kibitz-gate-check`'s one-shot CLI, this target keeps an NSApplication
-/// run loop alive so the icon stays visible and current between updates.
-
-/// Owns the floating icon panel and the polling timer that keeps it current.
+/// icon accordingly -- entirely Shell-local, no Brain round-trip.
 @MainActor
 final class FloatingIconController {
     private let panel: NSPanel
     private let button: NSButton
     private let allowlist: [AllowlistEntry]
+    private let sharedSettings: SharedSettings
     private var timer: Timer?
     private var lastAppliedState: IconState?
 
@@ -31,8 +24,9 @@ final class FloatingIconController {
     /// NSWindow) aren't torn down and recreated on every click.
     private var settingsWindowController: SettingsWindowController?
 
-    init(allowlist: [AllowlistEntry]) {
+    init(allowlist: [AllowlistEntry], sharedSettings: SharedSettings) {
         self.allowlist = allowlist
+        self.sharedSettings = sharedSettings
 
         let size = NSSize(width: 44, height: 44)
         panel = NSPanel(
@@ -53,10 +47,8 @@ final class FloatingIconController {
         button.imageScaling = .scaleProportionallyUpOrDown
         panel.contentView?.addSubview(button)
 
-        // Bottom-right corner: `kibitz-glance-loop`'s `ChatBubblePanel`
-        // already claims the top-right corner (see that file), so this
-        // avoids the two floating windows overlapping when both
-        // processes run at once.
+        // Bottom-right corner: `ChatBubblePanel` claims the top-right
+        // corner, so the two floating windows never overlap.
         if let screenFrame = NSScreen.main?.visibleFrame {
             let origin = NSPoint(x: screenFrame.maxX - size.width - 24, y: screenFrame.minY + 24)
             panel.setFrameOrigin(origin)
@@ -66,21 +58,19 @@ final class FloatingIconController {
         button.action = #selector(iconClicked)
     }
 
-    /// Orders the icon on screen. Named to mirror `ChatBubblePanel.show`.
+    /// Orders the icon on screen.
     func show() {
         panel.orderFrontRegardless()
     }
 
-    /// Clicking the floating icon pops up the same Settings/Quit menu the
-    /// old menu-bar version exposed via its status item's attached menu --
-    /// just triggered by a click on the icon itself instead.
+    /// Clicking the floating icon pops up a Settings/Quit menu.
     @objc private func iconClicked() {
         let menu = NSMenu()
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: "")
         settingsItem.target = self
         menu.addItem(settingsItem)
         menu.addItem(NSMenuItem.separator())
-        let quitItem = NSMenuItem(title: "Quit kibitz-menubar", action: #selector(quit), keyEquivalent: "")
+        let quitItem = NSMenuItem(title: "Quit kibitz", action: #selector(quit), keyEquivalent: "")
         quitItem.target = self
         menu.addItem(quitItem)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height), in: button)
@@ -90,7 +80,7 @@ final class FloatingIconController {
     /// icon" acceptance criterion), creating it on first use.
     @objc private func openSettings() {
         if settingsWindowController == nil {
-            settingsWindowController = SettingsWindowController()
+            settingsWindowController = SettingsWindowController(sharedSettings: sharedSettings)
         }
         settingsWindowController?.show()
     }
@@ -106,12 +96,6 @@ final class FloatingIconController {
     func startPolling(interval: TimeInterval = 1.5) {
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            // Timer's closure isn't statically known to the compiler to
-            // run on the main actor (even though it always does here,
-            // since this timer is only ever scheduled from `@MainActor`
-            // code), so hop through a `Task` rather than calling
-            // `refresh()` directly -- same pattern as
-            // `kibitz-glance-loop`'s `GlanceScheduler`.
             Task { @MainActor in
                 self?.refresh()
             }
@@ -122,20 +106,14 @@ final class FloatingIconController {
         guard let focus = FocusDetection.currentFocus() else { return }
         let decision = AllowlistMatch.evaluate(focus: focus, allowlist: allowlist)
         let state = IconState.from(decision: decision, focus: focus)
-        // Skip re-rendering the icon when the state hasn't changed since
-        // the last poll — avoids rebuilding the image/tint/tooltip on
-        // every tick while the same allowed/blocked focus stays in place.
         guard state != lastAppliedState else { return }
         apply(state)
         lastAppliedState = state
     }
 
-    /// Renders an `IconState` onto the real floating icon's button — the
+    /// Renders an `IconState` onto the real floating icon's button -- the
     /// one piece of this file that isn't covered by `IconStateTests`,
-    /// since it touches `NSButton` directly. The allowed/blocked symbols,
-    /// tint, and tooltip text are the only visible-distinctness decisions
-    /// made here; the state/label content itself comes from the tested
-    /// `IconState` seam.
+    /// since it touches `NSButton` directly.
     private func apply(_ state: IconState) {
         switch state {
         case .allowed(let identityLabel):
@@ -151,34 +129,3 @@ final class FloatingIconController {
         }
     }
 }
-
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var controller: FloatingIconController?
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        let defaultAllowlistPath = NSHomeDirectory() + "/.kibitz/allowlist.yaml"
-        let allowlistPath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : defaultAllowlistPath
-
-        guard let yaml = try? String(contentsOfFile: allowlistPath, encoding: .utf8) else {
-            print("kibitz-menubar: could not read allowlist at \(allowlistPath)")
-            NSApp.terminate(nil)
-            return
-        }
-
-        guard let allowlist = try? AllowlistParser.parse(yaml) else {
-            print("kibitz-menubar: could not parse allowlist at \(allowlistPath)")
-            NSApp.terminate(nil)
-            return
-        }
-
-        controller = FloatingIconController(allowlist: allowlist)
-        controller?.show()
-        controller?.startPolling()
-    }
-}
-
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory) // floating icon only, no Dock icon
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()

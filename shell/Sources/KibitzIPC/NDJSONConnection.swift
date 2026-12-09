@@ -10,6 +10,19 @@ public final class NDJSONConnection {
     private let fd: Int32
     private var buffer: [UInt8] = []
 
+    // Guards `send`'s write loop (ticket #16): a message larger than the
+    // socket's send buffer (e.g. a real glance image, ~200-300 KB base64
+    // encoded) forces `write()` to return a short count, so the loop below
+    // makes multiple separate `write` syscalls for one message. Without a
+    // lock, two threads calling `send` at once (the unified Shell app's
+    // `GlanceScheduler` and `VoiceSession` now share one connection) can
+    // have their write calls interleave mid-message, corrupting the
+    // NDJSON stream for both messages. `receive()` is read by exactly one
+    // dedicated thread for this connection's lifetime (see
+    // `kibitz-glance-loop`/the unified app's `ReplyListener`), so it needs
+    // no equivalent lock.
+    private let sendLock = NSLock()
+
     public init(fileDescriptor: Int32) {
         self.fd = fileDescriptor
     }
@@ -17,6 +30,8 @@ public final class NDJSONConnection {
     public func send(_ object: [String: Any]) throws {
         var line = try JSONSerialization.data(withJSONObject: object)
         line.append(0x0A)
+        sendLock.lock()
+        defer { sendLock.unlock() }
         try line.withUnsafeBytes { raw in
             var remaining = raw.count
             var ptr = raw.baseAddress!

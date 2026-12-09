@@ -1,0 +1,151 @@
+import AVFoundation
+import Foundation
+import KibitzIPC
+import KibitzVoice
+import Speech
+
+/// Owns one listen-and-transcribe session: starts the audio engine and
+/// Speech recognizer on `startListening()`, prints the live transcript as
+/// it updates, and on a final result sends the transcript to the Brain and
+/// tears down the audio session so a later double-tap can start a fresh one.
+final class VoiceSession {
+    private let connection: NDJSONConnection
+    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    private let audioEngine = AVAudioEngine()
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var isListening = false
+
+    /// Called once a session that was actually listening has fully torn
+    /// down (i.e. `finishListening` did real work, not a spurious call on
+    /// an already-stopped session) -- set by `MicActivationController` so
+    /// live-mic mode can immediately call `startListening()` again,
+    /// looping for as long as that mode is selected (ticket #13).
+    var onFinished: (() -> Void)?
+
+    init(connection: NDJSONConnection) {
+        self.connection = connection
+    }
+
+    /// Serializes every mutation of the state above. The CGEventTap callback
+    /// (startListening) runs on the main run loop's thread, but
+    /// SFSpeechRecognizer's completion closure (which calls finishListening)
+    /// is not documented to run on any particular queue -- without this,
+    /// a double-tap arriving just as a result is delivered races two
+    /// threads over the same AVAudioEngine tap/isListening state. Also the
+    /// reason `NDJSONConnection.send` (ticket #16) needs its own internal
+    /// lock now: this queue calls `connection.send()` for a `user_reply`
+    /// concurrently with `GlanceScheduler` calling it for a `glance` from
+    /// the main actor, on the one connection they now share.
+    private let queue = DispatchQueue(label: "kibitz.voice-session")
+
+    func startListening() {
+        queue.sync {
+            guard !isListening else {
+                print("kibitz: already listening, ignoring double-tap")
+                return
+            }
+            guard let recognizer, recognizer.isAvailable else {
+                print("kibitz: Speech recognizer unavailable (check Speech Recognition permission / locale support)")
+                return
+            }
+
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.shouldReportPartialResults = true
+            // Keep audio on-device rather than round-tripping through Apple's
+            // servers, per kibitz-v0-spec.md's Voice I/O decision.
+            request.requiresOnDeviceRecognition = true
+
+            let inputNode = audioEngine.inputNode
+            let recordingFormat = inputNode.outputFormat(forBus: 0)
+            inputNode.removeTap(onBus: 0)
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
+                request.append(buffer)
+            }
+
+            audioEngine.prepare()
+            do {
+                try audioEngine.start()
+            } catch {
+                print("kibitz: could not start audio engine: \(error)")
+                inputNode.removeTap(onBus: 0)
+                return
+            }
+
+            isListening = true
+            recognitionRequest = request
+            print("kibitz: listening (mic active)")
+
+            recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+                guard let self else { return }
+                if let result {
+                    // Live transcript -> chat bubble stand-in (ticket #10's
+                    // scope; the real chat bubble doesn't show partials).
+                    print("kibitz: transcript: \(result.bestTranscription.formattedString)")
+                    if result.isFinal {
+                        self.finishListening(finalTranscript: result.bestTranscription.formattedString)
+                    }
+                }
+                if let error {
+                    print("kibitz: recognition ended: \(error)")
+                    self.finishListening(finalTranscript: nil)
+                }
+            }
+        }
+    }
+
+    private func finishListening(finalTranscript: String?) {
+        // `didStop` distinguishes "this call actually tore a session down"
+        // from a spurious call on an already-stopped session, so
+        // `onFinished` (below, called outside the lock) only fires for the
+        // former -- it's what drives live-mic's continuous restart loop,
+        // and firing it spuriously would just be noisy (harmless, since
+        // `startListening()` already no-ops when already listening, but
+        // unnecessary).
+        var didStop = false
+        queue.sync {
+            guard isListening else { return }
+            didStop = true
+            isListening = false
+
+            audioEngine.stop()
+            audioEngine.inputNode.removeTap(onBus: 0)
+            recognitionRequest?.endAudio()
+            recognitionRequest = nil
+            recognitionTask = nil
+            print("kibitz: stopped listening (mic inactive)")
+
+            guard let finalTranscript, !finalTranscript.isEmpty else { return }
+
+            let message = UserReplyMessage.build(transcript: finalTranscript)
+            do {
+                try connection.send(message)
+                print("kibitz: sent final transcript to Brain: \"\(finalTranscript)\"")
+            } catch {
+                print("kibitz: failed to send transcript to Brain: \(error)")
+            }
+        }
+        // Called outside `queue.sync`: `onFinished` (live-mic mode) calls
+        // `startListening()`, which itself does `queue.sync` on this same
+        // serial queue -- calling that from inside this closure, on the
+        // same queue, would deadlock.
+        if didStop {
+            onFinished?()
+        }
+    }
+
+    /// Force-stops an active session regardless of whether the Speech
+    /// framework has detected a natural pause yet -- long-press Fn's
+    /// "listening ends on key release" (kibitz-v0-spec.md's Mic activation
+    /// decision) and a mode switch away from live-mic both need this,
+    /// unlike double-tap/live-mic's own natural VAD-detected end. Signals
+    /// end-of-audio to the recognizer, which asynchronously delivers a
+    /// final result and tears the session down via the usual
+    /// `finishListening` path -- no separate teardown here.
+    func stopListening() {
+        queue.sync {
+            guard isListening else { return }
+            recognitionRequest?.endAudio()
+        }
+    }
+}

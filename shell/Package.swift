@@ -17,20 +17,17 @@ let package = Package(
         .executableTarget(name: "kibitz-shell", dependencies: ["KibitzIPC"]),
         .executableTarget(name: "kibitz-gate-check", dependencies: ["KibitzAllowlist", "KibitzFocus"]),
         .executableTarget(
-            name: "kibitz-menubar",
-            dependencies: ["KibitzAllowlist", "KibitzFocus", "KibitzSettings"]
-        ),
-        .executableTarget(
             name: "kibitz-glance-check",
             dependencies: ["KibitzAllowlist", "KibitzFocus", "KibitzGlance", "KibitzIPC"]
         ),
+        // The unified Shell app (ticket #16), replacing the former
+        // kibitz-menubar/kibitz-glance-loop/kibitz-voice-input split.
         .executableTarget(
-            name: "kibitz-voice-input",
-            dependencies: ["KibitzVoice", "KibitzIPC", "KibitzSettings"]
-        ),
-        .executableTarget(
-            name: "kibitz-glance-loop",
-            dependencies: ["KibitzAllowlist", "KibitzFocus", "KibitzGlance", "KibitzIPC", "KibitzChat", "KibitzSettings"]
+            name: "kibitz",
+            dependencies: [
+                "KibitzAllowlist", "KibitzFocus", "KibitzGlance", "KibitzIPC",
+                "KibitzChat", "KibitzSettings", "KibitzVoice",
+            ]
         ),
         .testTarget(name: "KibitzIPCTests", dependencies: ["KibitzIPC"]),
         .testTarget(name: "KibitzAllowlistTests", dependencies: ["KibitzAllowlist"]),
