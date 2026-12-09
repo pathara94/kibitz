@@ -7,8 +7,10 @@ let package = Package(
     targets: [
         .target(name: "KibitzIPC"),
         .target(name: "KibitzAllowlist"),
+        .target(name: "KibitzFocus", dependencies: ["KibitzAllowlist"]),
         .executableTarget(name: "kibitz-shell", dependencies: ["KibitzIPC"]),
-        .executableTarget(name: "kibitz-gate-check", dependencies: ["KibitzAllowlist"]),
+        .executableTarget(name: "kibitz-gate-check", dependencies: ["KibitzAllowlist", "KibitzFocus"]),
+        .executableTarget(name: "kibitz-menubar", dependencies: ["KibitzAllowlist", "KibitzFocus"]),
         .testTarget(name: "KibitzIPCTests", dependencies: ["KibitzIPC"]),
         .testTarget(name: "KibitzAllowlistTests", dependencies: ["KibitzAllowlist"]),
     ]
