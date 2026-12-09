@@ -4,45 +4,86 @@ import KibitzAllowlist
 import KibitzFocus
 import KibitzSettings
 
-/// The floating icon status indicator (ticket #6): a persistent menu-bar
-/// presence that reflects the capture gate's most recent decision in real
-/// time. Polls the focused app/site on a short timer via the shared
+/// The floating icon status indicator (ticket #6; revised to match
+/// kibitz-v0-spec.md's actual "floating icon" wording -- a small icon that
+/// floats on top of the desktop, like `kibitz-glance-loop`'s
+/// `ChatBubblePanel`, not an `NSStatusItem` tucked into the system menu
+/// bar). Polls the focused app/site on a short timer via the shared
 /// `KibitzFocus.FocusDetection` (NSWorkspace + AppleScript, ADR 0003, also
 /// used by `kibitz-gate-check`), runs it through the same pure
 /// `AllowlistMatch`/`IconState` seam the tests exercise, and updates the
-/// status item accordingly — entirely Shell-local, no Brain round-trip.
-/// Unlike `kibitz-gate-check`'s one-shot CLI, this target keeps an
-/// NSApplication run loop alive so the icon stays visible and current
-/// between updates.
+/// icon accordingly — entirely Shell-local, no Brain round-trip. Unlike
+/// `kibitz-gate-check`'s one-shot CLI, this target keeps an NSApplication
+/// run loop alive so the icon stays visible and current between updates.
 
-/// Owns the `NSStatusItem` and the polling timer that keeps it current.
+/// Owns the floating icon panel and the polling timer that keeps it current.
 @MainActor
-final class MenuBarController {
-    private let statusItem: NSStatusItem
+final class FloatingIconController {
+    private let panel: NSPanel
+    private let button: NSButton
     private let allowlist: [AllowlistEntry]
     private var timer: Timer?
     private var lastAppliedState: IconState?
 
-    /// The settings panel (ticket #13), reachable from this menu's
-    /// "Settings…" item -- constructed lazily on first open and kept
-    /// alive afterward rather than rebuilt every time, so its window
-    /// controller (and its NSWindow) aren't torn down and recreated on
-    /// every click.
+    /// The settings panel (ticket #13), reachable by clicking the floating
+    /// icon -- constructed lazily on first open and kept alive afterward
+    /// rather than rebuilt every time, so its window controller (and its
+    /// NSWindow) aren't torn down and recreated on every click.
     private var settingsWindowController: SettingsWindowController?
 
     init(allowlist: [AllowlistEntry]) {
         self.allowlist = allowlist
-        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
+        let size = NSSize(width: 44, height: 44)
+        panel = NSPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.hasShadow = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.isReleasedWhenClosed = false
+
+        button = NSButton(frame: NSRect(origin: .zero, size: size))
+        button.isBordered = false
+        button.imageScaling = .scaleProportionallyUpOrDown
+        panel.contentView?.addSubview(button)
+
+        // Bottom-right corner: `kibitz-glance-loop`'s `ChatBubblePanel`
+        // already claims the top-right corner (see that file), so this
+        // avoids the two floating windows overlapping when both
+        // processes run at once.
+        if let screenFrame = NSScreen.main?.visibleFrame {
+            let origin = NSPoint(x: screenFrame.maxX - size.width - 24, y: screenFrame.minY + 24)
+            panel.setFrameOrigin(origin)
+        }
+
+        button.target = self
+        button.action = #selector(iconClicked)
+    }
+
+    /// Orders the icon on screen. Named to mirror `ChatBubblePanel.show`.
+    func show() {
+        panel.orderFrontRegardless()
+    }
+
+    /// Clicking the floating icon pops up the same Settings/Quit menu the
+    /// old menu-bar version exposed via its status item's attached menu --
+    /// just triggered by a click on the icon itself instead.
+    @objc private func iconClicked() {
         let menu = NSMenu()
-        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: "")
         settingsItem.target = self
         menu.addItem(settingsItem)
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(
-            NSMenuItem(title: "Quit kibitz-menubar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        )
-        statusItem.menu = menu
+        let quitItem = NSMenuItem(title: "Quit kibitz-menubar", action: #selector(quit), keyEquivalent: "")
+        quitItem.target = self
+        menu.addItem(quitItem)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height), in: button)
     }
 
     /// Opens the settings panel (ticket #13's "reachable from the floating
@@ -52,6 +93,10 @@ final class MenuBarController {
             settingsWindowController = SettingsWindowController()
         }
         settingsWindowController?.show()
+    }
+
+    @objc private func quit() {
+        NSApp.terminate(nil)
     }
 
     /// Refreshes immediately, then keeps refreshing every `interval` seconds.
@@ -77,21 +122,21 @@ final class MenuBarController {
         guard let focus = FocusDetection.currentFocus() else { return }
         let decision = AllowlistMatch.evaluate(focus: focus, allowlist: allowlist)
         let state = IconState.from(decision: decision, focus: focus)
-        // Skip re-rendering the status item when the state hasn't changed
-        // since the last poll — avoids rebuilding the image/tint/tooltip on
+        // Skip re-rendering the icon when the state hasn't changed since
+        // the last poll — avoids rebuilding the image/tint/tooltip on
         // every tick while the same allowed/blocked focus stays in place.
         guard state != lastAppliedState else { return }
         apply(state)
         lastAppliedState = state
     }
 
-    /// Renders an `IconState` onto the real status item — the one piece of
-    /// this file that isn't covered by `IconStateTests`, since it touches
-    /// `NSStatusItem` directly. The allowed/blocked symbols, tint, and
-    /// tooltip text are the only visible-distinctness decisions made here;
-    /// the state/label content itself comes from the tested `IconState` seam.
+    /// Renders an `IconState` onto the real floating icon's button — the
+    /// one piece of this file that isn't covered by `IconStateTests`,
+    /// since it touches `NSButton` directly. The allowed/blocked symbols,
+    /// tint, and tooltip text are the only visible-distinctness decisions
+    /// made here; the state/label content itself comes from the tested
+    /// `IconState` seam.
     private func apply(_ state: IconState) {
-        guard let button = statusItem.button else { return }
         switch state {
         case .allowed(let identityLabel):
             button.image = NSImage(systemSymbolName: "checkmark.shield.fill", accessibilityDescription: "Allowed")
@@ -108,7 +153,7 @@ final class MenuBarController {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var controller: MenuBarController?
+    private var controller: FloatingIconController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let defaultAllowlistPath = NSHomeDirectory() + "/.kibitz/allowlist.yaml"
@@ -126,13 +171,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        controller = MenuBarController(allowlist: allowlist)
+        controller = FloatingIconController(allowlist: allowlist)
+        controller?.show()
         controller?.startPolling()
     }
 }
 
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory) // menu-bar only, no Dock icon
+app.setActivationPolicy(.accessory) // floating icon only, no Dock icon
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()
