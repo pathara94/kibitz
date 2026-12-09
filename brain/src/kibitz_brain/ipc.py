@@ -106,6 +106,38 @@ def handle_one_message(conn: NDJSONConnection, judge_loop) -> None:
         # on_glance internally sends `speak` over `conn` for a non-silence
         # outcome and manages Cooldown; nothing further to do here.
         judge_loop.on_glance(image_bytes)
+    elif message_type == "settings_update":
+        # Shell -> Brain (ticket #13): applied to this connection's live,
+        # already-constructed `JudgeLoop` immediately via
+        # `set_cooldown_duration_seconds`, per
+        # docs/design/kibitz-v0-spec.md's Cadence defaults bullet
+        # ("Settings-UI changes ... are sent Shell->Brain as a
+        # `settings_update` NDJSON message ..., applied on receipt").
+        # `kibitz-glance-loop` is the Shell process that sends this (it
+        # already owns the live Brain connection); other fields may be
+        # added by later tickets without changing this dispatch shape.
+        cooldown_duration_seconds = message.get("cooldown_duration_seconds")
+        if cooldown_duration_seconds is not None:
+            try:
+                parsed_cooldown_duration_seconds = float(cooldown_duration_seconds)
+            except (TypeError, ValueError):
+                # Code-review finding: unlike the `glance` path's deliberate
+                # `MalformedGlance` catch, this conversion used to be
+                # unguarded -- a non-numeric value raised out of this
+                # function, and since `main.serve_forever`'s accept loop
+                # only catches `ConnectionClosed`, that would have killed
+                # the whole Brain process (every connected Shell), not
+                # just dropped one bad message. Drop and log instead.
+                logger.warning(
+                    "dropped malformed settings_update: cooldown_duration_seconds=%r",
+                    cooldown_duration_seconds,
+                )
+                return
+            judge_loop.set_cooldown_duration_seconds(parsed_cooldown_duration_seconds)
+        logger.info(
+            "received settings_update: cooldown_duration_seconds=%s",
+            cooldown_duration_seconds,
+        )
     elif message_type == "user_reply":
         was_in_cooldown = judge_loop.in_cooldown()
         # Clears Cooldown immediately (per kibitz-v0-spec.md's Cadence

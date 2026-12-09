@@ -281,6 +281,91 @@ def test_user_reply_during_cooldown_clears_it_and_lets_the_next_glance_through(c
     assert any("user_reply" in record.message for record in caplog.records)
 
 
+def test_settings_update_changes_cooldown_duration_on_the_live_judge_loop(caplog):
+    """Ticket #13 seam 3: a `settings_update` message changes the already-
+    constructed, stateful `JudgeLoop`'s cooldown duration for subsequent
+    `on_glance` calls on the same connection -- not just at construction.
+
+    Sequence: glance #1 speaks and enters Cooldown under the OLD (600s)
+    duration; `settings_update` shortens it to 5s; the clock advances 10s
+    (past the new duration, nowhere near the old one); glance #2 should
+    reach the provider again because Cooldown has elapsed under the new,
+    shorter duration.
+    """
+    path = _socket_path()
+    server = BrainServer(path)
+    provider = FakeProvider("advice", "take a short break")
+    clock = FakeClock(now=1000.0)
+
+    def serve_three():
+        conn = server.accept()
+        judge_loop = JudgeLoop(provider, conn, clock, random.Random())
+        handle_one_message(conn, judge_loop)  # glance #1: advice -> speaks, enters cooldown (600s)
+        with caplog.at_level(logging.INFO):
+            handle_one_message(conn, judge_loop)  # settings_update: cooldown -> 5s
+        handle_one_message(conn, judge_loop)  # glance #2: new duration already elapsed -> reaches provider
+
+    thread = threading.Thread(target=serve_three)
+    thread.start()
+
+    client_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client_sock.connect(path)
+    client = NDJSONConnection(client_sock)
+    client.send(_glance_message())
+    first_reply = client.receive()
+    client.send({"type": "settings_update", "cooldown_duration_seconds": 5.0})
+    clock.advance(10.0)
+    client.send(_glance_message())
+    second_reply = client.receive()
+
+    thread.join(timeout=2)
+
+    assert first_reply == {"type": "speak", "outcome": "advice", "text": "take a short break"}
+    assert second_reply == {"type": "speak", "outcome": "advice", "text": "take a short break"}
+    assert provider.judge_calls == 2
+    assert any("settings_update" in record.message for record in caplog.records)
+
+
+def test_a_malformed_settings_update_is_dropped_rather_than_crashing_the_server(caplog):
+    """Code-review finding: unlike the `glance` path's deliberate
+    `MalformedGlance` catch, the `settings_update` handler's `float(...)`
+    conversion was unguarded -- a non-numeric `cooldown_duration_seconds`
+    raised out of `handle_one_message`, and since `main.serve_forever`'s
+    accept loop only catches `ConnectionClosed`, that would kill the whole
+    Brain process for every connected Shell, not just drop one bad
+    message. Must behave like `MalformedGlance`: logged and dropped.
+    """
+    path = _socket_path()
+    server = BrainServer(path)
+
+    def serve_two():
+        conn = server.accept()
+        judge_loop = JudgeLoop(FakeProvider("silence"), conn, FakeClock(), random.Random())
+        with caplog.at_level(logging.INFO):
+            handle_one_message(conn, judge_loop)  # malformed settings_update: must not raise
+        handle_one_message(conn, judge_loop)  # connection must still be usable afterward
+
+    thread = threading.Thread(target=serve_two)
+    thread.start()
+
+    client_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client_sock.connect(path)
+    # A guard, not the thing under test: if the bug this test targets were
+    # still present, the server thread would die on the first message and
+    # never send a reply, which would otherwise hang this test forever on
+    # a blocking read.
+    client_sock.settimeout(2.0)
+    client = NDJSONConnection(client_sock)
+    client.send({"type": "settings_update", "cooldown_duration_seconds": "not-a-number"})
+    client.send({"type": "ping"})
+    reply = client.receive()
+
+    thread.join(timeout=2)  # a crash in the server thread would leave this hanging/erroring
+
+    assert reply == {"type": "pong"}
+    assert any("settings_update" in record.message for record in caplog.records)
+
+
 def test_user_reply_outside_cooldown_is_logged_and_does_not_crash(caplog):
     """Ticket #11: a `user_reply` with no pending question (Cooldown
     already inactive) must not crash or misbehave -- just get logged.

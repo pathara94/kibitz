@@ -13,22 +13,30 @@ let package = Package(
         .target(name: "KibitzGlance", dependencies: ["KibitzAllowlist"]),
         .target(name: "KibitzVoice"),
         .target(name: "KibitzChat"),
+        .target(name: "KibitzSettings"),
         .executableTarget(name: "kibitz-shell", dependencies: ["KibitzIPC"]),
         .executableTarget(name: "kibitz-gate-check", dependencies: ["KibitzAllowlist", "KibitzFocus"]),
-        .executableTarget(name: "kibitz-menubar", dependencies: ["KibitzAllowlist", "KibitzFocus"]),
+        .executableTarget(
+            name: "kibitz-menubar",
+            dependencies: ["KibitzAllowlist", "KibitzFocus", "KibitzSettings"]
+        ),
         .executableTarget(
             name: "kibitz-glance-check",
             dependencies: ["KibitzAllowlist", "KibitzFocus", "KibitzGlance", "KibitzIPC"]
         ),
-        .executableTarget(name: "kibitz-voice-input", dependencies: ["KibitzVoice", "KibitzIPC"]),
+        .executableTarget(
+            name: "kibitz-voice-input",
+            dependencies: ["KibitzVoice", "KibitzIPC", "KibitzSettings"]
+        ),
         .executableTarget(
             name: "kibitz-glance-loop",
-            dependencies: ["KibitzAllowlist", "KibitzFocus", "KibitzGlance", "KibitzIPC", "KibitzChat"]
+            dependencies: ["KibitzAllowlist", "KibitzFocus", "KibitzGlance", "KibitzIPC", "KibitzChat", "KibitzSettings"]
         ),
         .testTarget(name: "KibitzIPCTests", dependencies: ["KibitzIPC"]),
         .testTarget(name: "KibitzAllowlistTests", dependencies: ["KibitzAllowlist"]),
         .testTarget(name: "KibitzGlanceTests", dependencies: ["KibitzGlance"]),
         .testTarget(name: "KibitzVoiceTests", dependencies: ["KibitzVoice"]),
         .testTarget(name: "KibitzChatTests", dependencies: ["KibitzChat"]),
+        .testTarget(name: "KibitzSettingsTests", dependencies: ["KibitzSettings"]),
     ]
 )

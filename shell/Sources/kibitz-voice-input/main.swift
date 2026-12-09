@@ -2,31 +2,45 @@ import ApplicationServices
 import AVFoundation
 import Foundation
 import KibitzIPC
+import KibitzSettings
 import KibitzVoice
 import Speech
 
-/// OS glue for ticket #10 (push-to-talk voice input, double-tap Fn):
+/// OS glue for ticket #10 (push-to-talk voice input, double-tap Fn) and
+/// ticket #13 (settings panel: cadence + mic-activation mode):
 ///
 /// A `CGEventTap` watches `flagsChanged` events for keycode 63 (Fn) and
-/// feeds them to `DoubleTapDetector` (the pure, unit-tested seam in
-/// `KibitzVoice`). On a completed double-tap, it starts recording via
-/// `AVAudioEngine` and transcribing via `SFSpeechRecognizer`, prints the
-/// live transcript to stdout, and on the final transcript sends it to the
-/// Brain as a `user_reply` message over the existing `KibitzIPC` socket.
+/// feeds them to whichever pure detector (`DoubleTapDetector` or
+/// `LongPressDetector`, both unit-tested seams in `KibitzVoice`) matches
+/// the currently-selected `Settings.micActivationMode` -- routed through
+/// `MicActivationController`, below. Live-mic mode ignores the Fn key
+/// entirely and keeps `VoiceSession` listening continuously instead. On a
+/// completed activation, it starts recording via `AVAudioEngine` and
+/// transcribing via `SFSpeechRecognizer`, prints the live transcript to
+/// stdout, and on the final transcript sends it to the Brain as a
+/// `user_reply` message over the existing `KibitzIPC` socket.
+///
+/// `MicActivationController` also polls the shared `~/.kibitz/settings.json`
+/// (ticket #13's `SettingsStore`) on a short timer, so a mode switch made in
+/// `kibitz-menubar`'s settings panel takes effect in this already-running
+/// process without a restart -- the acceptance criterion this ticket is
+/// built around.
 ///
 /// Printing to stdout is a deliberate stand-in for "the chat bubble" named
-/// in the ticket's acceptance criteria — building the actual floating
+/// in ticket #10's acceptance criteria — building the actual floating
 /// chat-bubble UI is out of scope here; see
 /// docs/design/kibitz-v0-spec.md's "floating chat bubble UI" concept and
-/// this ticket's own report for why that UI itself isn't built by this
+/// that ticket's own report for why that UI itself isn't built by this
 /// change.
 ///
-/// This file is OS/hardware glue (real `CGEventTap`, real microphone, real
-/// Speech framework) and is intentionally not unit-tested, consistent with
-/// kibitz-v0-spec.md's Shell seam ("Real `ScreenCaptureKit`, AppleScript
-/// calls, `CGEventTap`, and TTS/STT playback are treated as thin, untested
-/// OS glue") and this project's established precedent
-/// (`kibitz-gate-check/main.swift`).
+/// This file is OS/hardware glue (real `CGEventTap`, real `Timer`, real
+/// microphone, real Speech framework) and is intentionally not
+/// unit-tested, consistent with kibitz-v0-spec.md's Shell seam ("Real
+/// `ScreenCaptureKit`, AppleScript calls, `CGEventTap`, and TTS/STT
+/// playback are treated as thin, untested OS glue") and this project's
+/// established precedent (`kibitz-gate-check/main.swift`). The actual
+/// hold-vs-release and tap-timing decisions it defers to are the tested
+/// `KibitzVoice` seams.
 
 // MARK: - Configuration
 
@@ -39,6 +53,19 @@ let fnKeyCode: Int64 = 63
 /// that still counts as a double-tap. Not independently tuned for this
 /// ticket; 0.3s is a common double-click-style default.
 let doubleTapMaxGap: TimeInterval = 0.3
+
+/// How long Fn must be held down before it counts as a long-press rather
+/// than an incidental tap. Not independently tuned; long enough to be a
+/// deliberate hold, short enough not to feel unresponsive.
+let longPressThreshold: TimeInterval = 0.6
+
+/// How often this process re-reads `~/.kibitz/settings.json` to pick up a
+/// mic-activation-mode change made in `kibitz-menubar`'s settings panel
+/// without restarting (ticket #13). Polling, not a push notification --
+/// consistent with this project's precedent (`kibitz-menubar`'s own
+/// focus-polling `Timer`).
+let settingsPollInterval: TimeInterval = 2.0
+let settingsPath = SettingsStore.defaultPath
 
 // MARK: - Brain connection
 
@@ -61,6 +88,13 @@ final class VoiceSession {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var isListening = false
+
+    /// Called once a session that was actually listening has fully torn
+    /// down (i.e. `finishListening` did real work, not a spurious call on
+    /// an already-stopped session) -- set by `MicActivationController` so
+    /// live-mic mode can immediately call `startListening()` again,
+    /// looping for as long as that mode is selected (ticket #13).
+    var onFinished: (() -> Void)?
 
     init(connection: NDJSONConnection) {
         self.connection = connection
@@ -130,8 +164,17 @@ final class VoiceSession {
     }
 
     private func finishListening(finalTranscript: String?) {
+        // `didStop` distinguishes "this call actually tore a session down"
+        // from a spurious call on an already-stopped session, so
+        // `onFinished` (below, called outside the lock) only fires for the
+        // former -- it's what drives live-mic's continuous restart loop,
+        // and firing it spuriously would just be noisy (harmless, since
+        // `startListening()` already no-ops when already listening, but
+        // unnecessary).
+        var didStop = false
         queue.sync {
             guard isListening else { return }
+            didStop = true
             isListening = false
 
             audioEngine.stop()
@@ -151,10 +194,158 @@ final class VoiceSession {
                 print("kibitz-voice-input: failed to send transcript to Brain: \(error)")
             }
         }
+        // Called outside `queue.sync`: `onFinished` (live-mic mode) calls
+        // `startListening()`, which itself does `queue.sync` on this same
+        // serial queue -- calling that from inside this closure, on the
+        // same queue, would deadlock.
+        if didStop {
+            onFinished?()
+        }
+    }
+
+    /// Force-stops an active session regardless of whether the Speech
+    /// framework has detected a natural pause yet -- long-press Fn's
+    /// "listening ends on key release" (kibitz-v0-spec.md's Mic activation
+    /// decision) and a mode switch away from live-mic both need this,
+    /// unlike double-tap/live-mic's own natural VAD-detected end. Signals
+    /// end-of-audio to the recognizer, which asynchronously delivers a
+    /// final result and tears the session down via the usual
+    /// `finishListening` path -- no separate teardown here.
+    func stopListening() {
+        queue.sync {
+            guard isListening else { return }
+            recognitionRequest?.endAudio()
+        }
     }
 }
 
 let voiceSession = VoiceSession(connection: connection)
+
+// MARK: - Mic-activation strategy selection (ticket #13)
+
+/// Owns which activation strategy -- double-tap Fn, long-press Fn, or
+/// live-mic/VAD -- is currently wired to `voiceSession`, chosen from
+/// `Settings.micActivationMode`, and switches between them at runtime when
+/// `setMode` reports a change (driven by the settings-poll `Timer` below).
+/// Tearing down the old strategy before installing the new one (cancelling
+/// a pending long-press `Timer`, force-stopping an active live-mic
+/// session) is what makes a mode switch take effect without restarting
+/// this process -- the acceptance criterion this ticket is built around.
+///
+/// `DoubleTapDetector`/`LongPressDetector` are the tested, pure decision
+/// seams in `KibitzVoice`; everything in this class besides constructing
+/// and feeding them (the real `Timer` scheduling) is OS glue, same as the
+/// rest of this file.
+final class MicActivationController {
+    private let voiceSession: VoiceSession
+    private(set) var mode: MicActivationMode
+    private var doubleTapDetector: DoubleTapDetector
+    private var longPressDetector: LongPressDetector
+    private var longPressTimer: Timer?
+
+    init(voiceSession: VoiceSession, initialMode: MicActivationMode) {
+        self.voiceSession = voiceSession
+        self.mode = initialMode
+        self.doubleTapDetector = DoubleTapDetector(maxGap: doubleTapMaxGap)
+        self.longPressDetector = LongPressDetector(threshold: longPressThreshold)
+        voiceSession.onFinished = { [weak self] in
+            self?.handleSessionFinished()
+        }
+        activateCurrentMode()
+    }
+
+    /// Call whenever a settings poll finds a different mode than the one
+    /// currently active. A no-op if `newMode` matches the current mode.
+    func setMode(_ newMode: MicActivationMode) {
+        guard newMode != mode else { return }
+        print("kibitz-voice-input: mic-activation mode changed: \(mode) -> \(newMode)")
+        teardownCurrentMode()
+        mode = newMode
+        activateCurrentMode()
+    }
+
+    /// Routes one Fn `flagsChanged` transition to whichever detector
+    /// matches the current mode. A no-op in live-mic mode, which never
+    /// needs the Fn key at all.
+    func handleFnKeyEvent(_ event: KeyEvent) {
+        switch mode {
+        case .doubleTapFn:
+            if doubleTapDetector.handle(event) {
+                print("kibitz-voice-input: double-tap Fn detected")
+                voiceSession.startListening()
+            }
+        case .longPressFn:
+            switch event.kind {
+            case .down:
+                let deadline = longPressDetector.keyDown(at: event.timestamp)
+                armLongPressTimer(deadline: deadline, keyDownTimestamp: event.timestamp)
+            case .up:
+                if longPressDetector.keyUp(at: event.timestamp) {
+                    print("kibitz-voice-input: long-press Fn released, stopping")
+                    voiceSession.stopListening()
+                }
+            }
+        case .liveMic:
+            break
+        }
+    }
+
+    private func armLongPressTimer(deadline: TimeInterval, keyDownTimestamp: TimeInterval) {
+        longPressTimer?.invalidate()
+        let delay = max(0, deadline - keyDownTimestamp)
+        longPressTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            self?.handleLongPressDeadline()
+        }
+    }
+
+    private func handleLongPressDeadline() {
+        // `deadlineReached()` itself decides whether the key is still down
+        // (it may have been released, and `keyUp` already resolved the
+        // pending state, before this `Timer` fired).
+        if longPressDetector.deadlineReached() {
+            print("kibitz-voice-input: long-press Fn detected")
+            voiceSession.startListening()
+        }
+    }
+
+    private func handleSessionFinished() {
+        // Live-mic's continuous restart loop (ticket #13): as soon as one
+        // session's final transcript arrives and it tears down, start
+        // listening again right away, for as long as live-mic stays
+        // selected.
+        if mode == .liveMic {
+            voiceSession.startListening()
+        }
+    }
+
+    private func teardownCurrentMode() {
+        switch mode {
+        case .doubleTapFn:
+            doubleTapDetector = DoubleTapDetector(maxGap: doubleTapMaxGap)
+        case .longPressFn:
+            longPressTimer?.invalidate()
+            longPressTimer = nil
+            longPressDetector = LongPressDetector(threshold: longPressThreshold)
+            voiceSession.stopListening()
+        case .liveMic:
+            voiceSession.stopListening()
+        }
+    }
+
+    private func activateCurrentMode() {
+        switch mode {
+        case .doubleTapFn, .longPressFn:
+            break // Fn-gated; nothing to do until a key event arrives.
+        case .liveMic:
+            // No gesture at all: start listening immediately, per ticket
+            // #13's live-mic/VAD design.
+            voiceSession.startListening()
+        }
+    }
+}
+
+let initialSettings = SettingsStore.load(from: settingsPath)
+let micController = MicActivationController(voiceSession: voiceSession, initialMode: initialSettings.micActivationMode)
 
 // MARK: - Permissions
 //
@@ -190,15 +381,13 @@ default:
     print("kibitz-voice-input: microphone permission not granted; grant it in System Settings -> Privacy & Security -> Microphone.")
 }
 
-// MARK: - Double-tap Fn detection via CGEventTap
-
-var doubleTapDetector = DoubleTapDetector(maxGap: doubleTapMaxGap)
+// MARK: - Fn key detection via CGEventTap
 
 /// Converts one `flagsChanged` `CGEvent` for the Fn key into a `KeyEvent`
-/// and feeds it to the pure `DoubleTapDetector`; on a completed double-tap,
-/// starts a voice session. Kept as a free function (not a closure capturing
-/// locals) so it can be used directly as the event tap's C-compatible
-/// callback.
+/// and routes it to `MicActivationController`, which dispatches it to
+/// whichever detector matches the currently-selected mic-activation mode
+/// (ticket #13). Kept as a free function (not a closure capturing locals)
+/// so it can be used directly as the event tap's C-compatible callback.
 func handleFlagsChanged(event: CGEvent) {
     let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
     guard keyCode == fnKeyCode else { return }
@@ -207,10 +396,7 @@ func handleFlagsChanged(event: CGEvent) {
     let timestamp = TimeInterval(event.timestamp) / 1_000_000_000 // ns -> s
     let keyEvent = KeyEvent(isFnDown ? .down : .up, at: timestamp)
 
-    if doubleTapDetector.handle(keyEvent) {
-        print("kibitz-voice-input: double-tap Fn detected")
-        voiceSession.startListening()
-    }
+    micController.handleFnKeyEvent(keyEvent)
 }
 
 func eventTapCallback(
@@ -243,5 +429,19 @@ let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap,
 CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
 CGEvent.tapEnable(tap: eventTap, enable: true)
 
-print("kibitz-voice-input: watching for double-tap Fn (keycode \(fnKeyCode), max gap \(doubleTapMaxGap)s)")
+// MARK: - Settings polling (ticket #13)
+//
+// Re-reads the shared settings file on a short timer so a mic-activation-
+// mode change made in `kibitz-menubar`'s settings panel (a separate
+// process -- see this ticket's report on why these three Shell
+// executables aren't unified) takes effect here without restarting this
+// process. Scheduled on the same run loop `CFRunLoopRun()` drives below,
+// in `.commonModes` so it keeps firing alongside the event tap's source.
+let settingsPollTimer = Timer.scheduledTimer(withTimeInterval: settingsPollInterval, repeats: true) { _ in
+    let latest = SettingsStore.load(from: settingsPath)
+    micController.setMode(latest.micActivationMode)
+}
+RunLoop.current.add(settingsPollTimer, forMode: .common)
+
+print("kibitz-voice-input: watching for Fn key activity (keycode \(fnKeyCode)); mic-activation mode: \(micController.mode)")
 CFRunLoopRun()

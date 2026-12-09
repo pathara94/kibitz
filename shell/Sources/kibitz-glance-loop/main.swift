@@ -7,6 +7,7 @@ import KibitzChat
 import KibitzFocus
 import KibitzGlance
 import KibitzIPC
+import KibitzSettings
 
 /// kibitz-glance-loop (ticket #8): the first fully-wired, text-only Shell
 /// process tying the real Brain (JudgeLoop + GeminiFlashProvider) to a
@@ -40,7 +41,11 @@ import KibitzIPC
 /// ~2-8 minutes while an allowlisted context is focused"); mirrors
 /// `brain/src/kibitz_brain/orchestrator.py`'s
 /// `GLANCE_INTERVAL_MIN/MAX_SECONDS`. Exact timing isn't under test, per
-/// ticket #8.
+/// ticket #8. As of ticket #13, these are only the fallback values used
+/// before the first settings read -- `GlanceScheduler.scheduleNext()`
+/// re-reads `Settings` on every cycle and uses its interval bounds
+/// instead, so a change made in `kibitz-menubar`'s settings panel takes
+/// effect without restarting this process.
 let glanceIntervalMinSeconds: TimeInterval = 120
 let glanceIntervalMaxSeconds: TimeInterval = 480
 
@@ -146,19 +151,51 @@ final class Speaker {
 final class GlanceScheduler {
     private let connection: NDJSONConnection
     private let allowlist: [AllowlistEntry]
+    private let settingsPath: String
     private var timer: Timer?
 
-    init(connection: NDJSONConnection, allowlist: [AllowlistEntry]) {
+    /// Detects a changed `cooldown_duration_seconds` across polls (ticket
+    /// #13), so this doesn't send a redundant `settings_update` every
+    /// single cycle -- only committed once `sendSettingsUpdateIfChanged`'s
+    /// send actually succeeds, so a failed send (Brain unreachable) is
+    /// retried on the next cycle rather than given up on. Shared seam
+    /// (`KibitzSettings.ChangeDetector`) rather than an ad hoc `Double?`,
+    /// since this is the same "poll settings, act on a changed field"
+    /// shape `kibitz-voice-input`'s `MicActivationController` also needs
+    /// for mode changes -- that site keeps its own `mode` property
+    /// instead of this type, though, since there `mode` is simultaneously
+    /// the dispatch state the controller needs regardless of change
+    /// detection, not a value kept only to detect a change.
+    private var cooldownDurationChangeDetector = ChangeDetector<Double>()
+
+    init(connection: NDJSONConnection, allowlist: [AllowlistEntry], settingsPath: String = SettingsStore.defaultPath) {
         self.connection = connection
         self.allowlist = allowlist
+        self.settingsPath = settingsPath
     }
 
     func start() {
         scheduleNext()
     }
 
+    /// Re-reads `Settings` before computing the next interval (ticket #13)
+    /// rather than only ever reading the hardcoded `glanceIntervalMin/
+    /// MaxSeconds` constants, so a change made in `kibitz-menubar`'s
+    /// settings panel to the glance-interval bounds takes effect on the
+    /// very next cycle without restarting this process. Also forwards a
+    /// changed cooldown duration to the Brain as a `settings_update`
+    /// message over the already-open connection -- the Brain, not this
+    /// process, owns Cooldown state (see this ticket's report).
     private func scheduleNext() {
-        let interval = Double.random(in: glanceIntervalMinSeconds...glanceIntervalMaxSeconds)
+        // `SettingsStore.load` always returns sane, min<=max, positive
+        // bounds (`Settings.sanitized()` normalizes a hand-edited file
+        // that violates that before this ever sees it) -- `Double.random(
+        // in:)` below relies on that guarantee rather than re-deriving it
+        // here too.
+        let settings = SettingsStore.load(from: settingsPath)
+        sendSettingsUpdateIfChanged(settings)
+
+        let interval = Double.random(in: settings.glanceIntervalMinSeconds...settings.glanceIntervalMaxSeconds)
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             // Timer's closure isn't statically known to the compiler to run
             // on the main actor (even though it always does here, since
@@ -167,6 +204,22 @@ final class GlanceScheduler {
             Task { @MainActor in
                 self?.fire()
             }
+        }
+    }
+
+    private func sendSettingsUpdateIfChanged(_ settings: Settings) {
+        guard cooldownDurationChangeDetector.hasChanged(to: settings.cooldownDurationSeconds) else { return }
+        do {
+            try connection.send(SettingsUpdateMessage.build(cooldownDurationSeconds: settings.cooldownDurationSeconds))
+            cooldownDurationChangeDetector.commit(settings.cooldownDurationSeconds)
+            print("kibitz-glance-loop: sent settings_update (cooldown_duration_seconds=\(settings.cooldownDurationSeconds)) to Brain")
+        } catch {
+            // Per kibitz-v0-spec.md's Cadence defaults bullet: if the
+            // Brain is unreachable, the message is dropped silently, no
+            // retry/user-facing feedback -- deliberately not committed, so
+            // the next cycle tries again naturally rather than giving up
+            // on this value forever.
+            print("kibitz-glance-loop: failed to send settings_update: \(error)")
         }
     }
 

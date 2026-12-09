@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import KibitzAllowlist
 import KibitzFocus
+import KibitzSettings
 
 /// The floating icon status indicator (ticket #6): a persistent menu-bar
 /// presence that reflects the capture gate's most recent decision in real
@@ -15,21 +16,42 @@ import KibitzFocus
 /// between updates.
 
 /// Owns the `NSStatusItem` and the polling timer that keeps it current.
+@MainActor
 final class MenuBarController {
     private let statusItem: NSStatusItem
     private let allowlist: [AllowlistEntry]
     private var timer: Timer?
     private var lastAppliedState: IconState?
 
+    /// The settings panel (ticket #13), reachable from this menu's
+    /// "Settings…" item -- constructed lazily on first open and kept
+    /// alive afterward rather than rebuilt every time, so its window
+    /// controller (and its NSWindow) aren't torn down and recreated on
+    /// every click.
+    private var settingsWindowController: SettingsWindowController?
+
     init(allowlist: [AllowlistEntry]) {
         self.allowlist = allowlist
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
         let menu = NSMenu()
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+        menu.addItem(NSMenuItem.separator())
         menu.addItem(
             NSMenuItem(title: "Quit kibitz-menubar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         )
         statusItem.menu = menu
+    }
+
+    /// Opens the settings panel (ticket #13's "reachable from the floating
+    /// icon" acceptance criterion), creating it on first use.
+    @objc private func openSettings() {
+        if settingsWindowController == nil {
+            settingsWindowController = SettingsWindowController()
+        }
+        settingsWindowController?.show()
     }
 
     /// Refreshes immediately, then keeps refreshing every `interval` seconds.
@@ -39,7 +61,15 @@ final class MenuBarController {
     func startPolling(interval: TimeInterval = 1.5) {
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            self?.refresh()
+            // Timer's closure isn't statically known to the compiler to
+            // run on the main actor (even though it always does here,
+            // since this timer is only ever scheduled from `@MainActor`
+            // code), so hop through a `Task` rather than calling
+            // `refresh()` directly -- same pattern as
+            // `kibitz-glance-loop`'s `GlanceScheduler`.
+            Task { @MainActor in
+                self?.refresh()
+            }
         }
     }
 
