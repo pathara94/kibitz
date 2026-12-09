@@ -7,3 +7,4 @@ brain/.venv/
 brain/__pycache__/
 brain/**/__pycache__/
 brain/*.egg-info/
+brain/**/*.egg-info/

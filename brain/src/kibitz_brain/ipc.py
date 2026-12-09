@@ -1,6 +1,11 @@
+import base64
+import binascii
 import json
+import logging
 import os
 import socket
+
+logger = logging.getLogger(__name__)
 
 
 class ConnectionClosed(Exception):
@@ -40,7 +45,38 @@ class BrainServer:
         return NDJSONConnection(client_sock)
 
 
+class MalformedGlance(Exception):
+    """Raised when a `glance` message's `image_base64` field isn't valid
+    base64. Caught by the message loop so one bad message from the Shell
+    can't take down the whole Brain process.
+    """
+
+
+def summarize_glance(message: dict) -> dict:
+    """Pure extraction for a `glance` message: identity plus the decoded
+    image's byte length (not the image bytes themselves — the Brain only
+    logs receipt for now, per ticket #5; judging the image comes later).
+    """
+    identity = message.get("identity", {})
+    try:
+        image_bytes = base64.b64decode(message.get("image_base64", ""), validate=True)
+    except binascii.Error as exc:
+        raise MalformedGlance(str(exc)) from exc
+    return {"identity": identity, "image_bytes": len(image_bytes)}
+
+
 def handle_one_message(conn: NDJSONConnection) -> None:
     message = conn.receive()
     if message.get("type") == "ping":
         conn.send({"type": "pong"})
+    elif message.get("type") == "glance":
+        try:
+            summary = summarize_glance(message)
+        except MalformedGlance as exc:
+            logger.warning("dropped malformed glance message: %s", exc)
+            return
+        logger.info(
+            "received glance: identity=%s image_bytes=%d",
+            summary["identity"],
+            summary["image_bytes"],
+        )
