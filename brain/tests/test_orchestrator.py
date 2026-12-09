@@ -146,6 +146,50 @@ def test_a_seeded_rng_makes_the_glance_interval_reproducible_and_in_bounds():
     assert 120.0 <= interval <= 480.0
 
 
+def test_set_cooldown_duration_changes_the_duration_used_by_a_later_on_glance():
+    """Ticket #13 seam 3: `settings_update` needs a way to change an
+    already-constructed `JudgeLoop`'s cooldown duration, applied to
+    subsequent `on_glance` calls -- not just at construction time.
+    """
+    provider = FakeProvider("advice", "take a short break")
+    transport = FakeTransport()
+    clock = FakeClock(now=1000.0)
+    loop = JudgeLoop(provider, transport, clock, FakeRng(0), cooldown_duration_seconds=600.0)
+
+    loop.on_glance(image="screenshot")  # advice -> enters cooldown until 1600.0 (old duration)
+    loop.set_cooldown_duration_seconds(10.0)
+    clock.advance(20.0)  # past the NEW duration, well within the OLD one
+
+    loop.on_glance(image="screenshot")
+
+    assert provider.judge_calls == 2  # cooldown already elapsed under the new, shorter duration
+
+
+def test_set_cooldown_duration_applies_to_the_next_cooldown_entered_too():
+    provider = FakeProvider("advice", "take a short break")
+    transport = FakeTransport()
+    clock = FakeClock(now=1000.0)
+    loop = JudgeLoop(provider, transport, clock, FakeRng(0), cooldown_duration_seconds=600.0)
+
+    loop.set_cooldown_duration_seconds(5.0)
+    loop.on_glance(image="screenshot")  # advice -> enters cooldown until 1005.0 (new duration)
+    clock.advance(5.0)
+
+    loop.on_glance(image="screenshot")
+
+    assert provider.judge_calls == 2
+
+
+def test_next_glance_interval_accepts_explicit_bounds():
+    rng = FakeRng(300.0)
+    loop = JudgeLoop(FakeProvider("silence"), FakeTransport(), FakeClock(), rng)
+
+    interval = loop.next_glance_interval_seconds(min_seconds=10.0, max_seconds=20.0)
+
+    assert interval == 300.0
+    assert rng.uniform_calls == [(10.0, 20.0)]
+
+
 def test_a_reply_clears_cooldown_immediately_regardless_of_time_remaining():
     provider = FakeProvider("advice")
     transport = FakeTransport()

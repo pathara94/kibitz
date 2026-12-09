@@ -45,7 +45,13 @@ class JudgeLoop:
         self._clock = clock
         self._rng = rng
         self._cooldown_duration_seconds = cooldown_duration_seconds
-        self._cooldown_until = None
+        # The timestamp Cooldown was entered at, not its precomputed end
+        # time -- so a `set_cooldown_duration_seconds` call made *during* an
+        # active Cooldown (ticket #13's `settings_update`) changes how much
+        # longer it lasts immediately (`in_cooldown` always recomputes the
+        # end time from the *current* duration), rather than only affecting
+        # a Cooldown entered later.
+        self._cooldown_started_at = None
 
     def on_glance(self, image) -> None:
         if self.in_cooldown():
@@ -54,10 +60,22 @@ class JudgeLoop:
         if result.outcome == SILENCE:
             return
         self._transport.send({"type": "speak", "outcome": result.outcome, "text": result.text})
-        self._cooldown_until = self._clock.now() + self._cooldown_duration_seconds
+        self._cooldown_started_at = self._clock.now()
 
     def on_reply(self) -> None:
-        self._cooldown_until = None
+        self._cooldown_started_at = None
+
+    def set_cooldown_duration_seconds(self, cooldown_duration_seconds: float) -> None:
+        """Changes the cooldown duration used by `in_cooldown`/`on_glance`
+        from this point on, on this same, already-constructed instance --
+        the Brain-side half of a `settings_update` message (ticket #13),
+        since `cooldown_duration_seconds` is otherwise only ever set at
+        construction time (one `JudgeLoop` per connection, per
+        `main.serve_forever`). Applies to a Cooldown already in progress
+        too, since `in_cooldown` recomputes the end time from the current
+        duration on every call rather than caching it.
+        """
+        self._cooldown_duration_seconds = cooldown_duration_seconds
 
     def in_cooldown(self) -> bool:
         """Whether a non-silence outcome is still awaiting a reply or timeout.
@@ -67,8 +85,20 @@ class JudgeLoop:
         relying on `on_glance` silently dropping judged glances taken while
         the timer kept firing.
         """
-        return self._cooldown_until is not None and self._clock.now() < self._cooldown_until
+        if self._cooldown_started_at is None:
+            return False
+        cooldown_until = self._cooldown_started_at + self._cooldown_duration_seconds
+        return self._clock.now() < cooldown_until
 
-    def next_glance_interval_seconds(self) -> float:
-        """A randomized Glance interval, ~2-8 minutes, per the injected rng."""
-        return self._rng.uniform(GLANCE_INTERVAL_MIN_SECONDS, GLANCE_INTERVAL_MAX_SECONDS)
+    def next_glance_interval_seconds(
+        self,
+        min_seconds: float = GLANCE_INTERVAL_MIN_SECONDS,
+        max_seconds: float = GLANCE_INTERVAL_MAX_SECONDS,
+    ) -> float:
+        """A randomized Glance interval, per the injected rng, within
+        `[min_seconds, max_seconds]` -- ~2-8 minutes by default, per
+        kibitz-v0-spec.md's Cadence defaults, but overridable (ticket #13)
+        so a settings-driven value can flow through from the Shell instead
+        of only ever reading the hardcoded module constants.
+        """
+        return self._rng.uniform(min_seconds, max_seconds)
