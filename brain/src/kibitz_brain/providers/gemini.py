@@ -1,0 +1,194 @@
+"""GeminiFlashProvider: the real VisionProvider adapter behind JudgeLoop's
+`provider.judge(image) -> outcome` port (see orchestrator.py), sending a
+screenshot and a judging prompt to Gemini Flash's free tier and parsing the
+response into the four-outcome Judge taxonomy (per GLOSSARY.md /
+kibitz-v0-spec.md): "silence", "acknowledgement", "advice", "question".
+
+Prompt/response contract (ticket #7's design choice, documented here since
+it's non-obvious): the prompt (JUDGE_PROMPT, below) instructs Gemini to
+reply with exactly one raw JSON object of the shape
+    {"outcome": "SILENCE" | "ACKNOWLEDGEMENT" | "ADVICE" | "QUESTION", "text": "<string>"}
+A JSON object (rather than a bare keyword) was chosen so a later ticket can
+carry the "text" field through to the Shell's `speak` message without a
+second model call; only "outcome" is consumed by `judge()` today, since
+that's all JudgeLoop's provider interface requires. `parse_judge_response`
+tolerates a markdown code fence around the JSON (Gemini sometimes adds one
+despite the prompt) and fails safely into "silence" for anything else
+unparseable or unrecognized - never raising - per the acceptance criteria.
+
+HTTP: the real call (`_http_post_via_urllib`) is hand-rolled on top of the
+standard library (`urllib.request`) rather than a third-party HTTP/SDK
+dependency, per ADR 0002 and kibitz-v0-spec.md's "Provider interface"
+Alternatives Considered entry (hand-rolled vs. a multi-provider SDK,
+rejected "to avoid a dependency for what is three REST calls"). It is
+injected as `http_post` precisely so `judge()` can be tested without a real
+network call or API key (see brain/tests/test_gemini_provider.py); the
+default argument is the real stdlib implementation, so production code can
+construct `GeminiFlashProvider()` with zero extra wiring once GEMINI_API_KEY
+is set in the environment.
+"""
+
+import base64
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+
+from kibitz_brain.orchestrator import SILENCE
+
+# NOTE: Gemini model ids/aliases are retired by Google on their own schedule
+# (e.g. gemini-1.5-flash's "-002" target was retired 2025-09-24) and this
+# sandboxed environment has no network access to confirm which Flash model
+# id is current as of integration time. A human verifying ticket #7's
+# acceptance criterion #1 against a real API key MUST first check
+# https://ai.google.dev/gemini-api/docs/models for the current Gemini Flash
+# free-tier model id and update GEMINI_MODEL below if it has changed.
+GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+
+# See the module docstring above for the full prompt/response contract.
+JUDGE_PROMPT = """You are kibitz, a screen-watching AI mentor. You are shown one \
+screenshot of the user's currently focused, allowlisted app or site (a "glance"). \
+Decide whether this moment is worth a single, brief spoken comment.
+
+Respond with exactly one raw JSON object and nothing else - no markdown, no \
+explanation outside the JSON - matching this shape:
+
+{"outcome": "SILENCE" | "ACKNOWLEDGEMENT" | "ADVICE" | "QUESTION", "text": "<string>"}
+
+- SILENCE: nothing worth commenting on right now (the expected majority case). \
+"text" should be an empty string.
+- ACKNOWLEDGEMENT: a brief, encouraging acknowledgement with no question attached.
+- ADVICE: a single piece of unprompted advice or a solution.
+- QUESTION: exactly one short Socratic question to prompt the user's thinking.
+
+Pick exactly one outcome. Never include more than one spoken thought in "text"."""
+
+
+class MissingAPIKeyError(RuntimeError):
+    """Raised at construction time when GEMINI_API_KEY is not set.
+
+    Fails loudly and immediately, per ticket #7 - never silently, and never
+    deferred to the first `judge()` call where it could surprise JudgeLoop.
+    """
+
+
+_VALID_OUTCOMES = {"silence", "acknowledgement", "advice", "question"}
+
+# Gemini sometimes wraps its JSON reply in a markdown code fence (```json ... ```)
+# even when the prompt asks for raw JSON; strip that before parsing.
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
+
+
+def parse_judge_response(body: dict) -> str:
+    """Parse a raw Gemini `generateContent` response body into one of the
+    four Judge outcomes (per GLOSSARY.md / kibitz-v0-spec.md).
+
+    See the module docstring for the exact prompt/response contract. Any
+    response that doesn't match the contract fails safely into "silence"
+    rather than raising, per ticket #7's acceptance criteria.
+    """
+    try:
+        text = body["candidates"][0]["content"]["parts"][0]["text"]
+        fence_match = _CODE_FENCE_RE.match(text.strip())
+        if fence_match:
+            text = fence_match.group(1)
+        payload = json.loads(text)
+        outcome = payload["outcome"].lower()
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        return SILENCE
+    if outcome not in _VALID_OUTCOMES:
+        return SILENCE
+    return outcome
+
+
+DEFAULT_HTTP_TIMEOUT_SECONDS = 10.0
+
+
+class _UrllibJSONResponse:
+    """Wraps a real urllib response/error to match the `http_post` seam's
+    expected response shape: `.status_code` and `.json()` (see FakeHttpResponse
+    in brain/tests/test_gemini_provider.py).
+    """
+
+    def __init__(self, status_code: int, body_bytes: bytes):
+        self.status_code = status_code
+        self._body_bytes = body_bytes
+
+    def json(self):
+        return json.loads(self._body_bytes.decode("utf-8"))
+
+
+def _http_post_via_urllib(url, json_body, headers):
+    """The real HTTP call, standard-library only (see module docstring for
+    why). This is the thin, untestable-without-credentials glue ticket #7
+    explicitly allows to go unverified in this sandboxed environment (no
+    real GEMINI_API_KEY, no outbound network access): a human with a real
+    key can verify it by calling `GeminiFlashProvider().judge(image_bytes)`
+    with no code changes.
+
+    A non-2xx HTTP response (e.g. a 429 rate limit) is returned as a normal
+    response object, not raised, so `judge()`'s existing status-code check
+    handles it uniformly with other non-200 cases. A network-level failure
+    (DNS, timeout, connection refused, etc.) propagates as an exception,
+    which `judge()` catches and turns into "silence".
+    """
+    data = json.dumps(json_body).encode("utf-8")
+    request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=DEFAULT_HTTP_TIMEOUT_SECONDS) as http_response:
+            return _UrllibJSONResponse(http_response.status, http_response.read())
+    except urllib.error.HTTPError as http_error:
+        return _UrllibJSONResponse(http_error.code, http_error.read())
+
+
+class GeminiFlashProvider:
+    """A VisionProvider adapter: judges a screenshot via Gemini Flash's free
+    tier `generateContent` endpoint, satisfying JudgeLoop's expected
+    `provider.judge(image) -> outcome` interface exactly (see orchestrator.py).
+    """
+
+    def __init__(self, http_post=_http_post_via_urllib, api_key: str | None = None):
+        self._http_post = http_post
+        self._api_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY")
+        if not self._api_key:
+            raise MissingAPIKeyError(
+                "GEMINI_API_KEY is not set; GeminiFlashProvider cannot be constructed "
+                "without an API key. Set the GEMINI_API_KEY environment variable."
+            )
+
+    def judge(self, image: bytes) -> str:
+        """Judge a screenshot via Gemini Flash, returning one of the four
+        outcome strings JudgeLoop expects. Never raises: a network error,
+        a non-200 response (including a 429 rate limit), or an unparseable
+        body all fail safely into "silence" rather than crashing the Brain
+        process, per ticket #7's acceptance criteria.
+        """
+        body = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": JUDGE_PROMPT},
+                        {
+                            "inline_data": {
+                                "mime_type": "image/png",
+                                "data": base64.b64encode(image).decode("ascii"),
+                            }
+                        },
+                    ]
+                }
+            ]
+        }
+        headers = {"Content-Type": "application/json", "x-goog-api-key": self._api_key}
+        try:
+            response = self._http_post(GEMINI_API_URL, body, headers)
+        except Exception:
+            return SILENCE
+        if response.status_code != 200:
+            return SILENCE
+        try:
+            response_body = response.json()
+        except Exception:
+            return SILENCE
+        return parse_judge_response(response_body)

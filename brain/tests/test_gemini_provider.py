@@ -1,0 +1,155 @@
+import base64
+
+import pytest
+
+from kibitz_brain.providers.gemini import GeminiFlashProvider, MissingAPIKeyError, parse_judge_response
+
+
+def _response_body(text):
+    return {"candidates": [{"content": {"parts": [{"text": text}]}}]}
+
+
+def test_parses_an_acknowledgement_response_into_that_outcome():
+    body = _response_body('{"outcome": "ACKNOWLEDGEMENT", "text": "nice work"}')
+
+    assert parse_judge_response(body) == "acknowledgement"
+
+
+def test_parses_a_silence_response_into_that_outcome():
+    body = _response_body('{"outcome": "SILENCE", "text": ""}')
+
+    assert parse_judge_response(body) == "silence"
+
+
+def test_parses_an_advice_response_into_that_outcome():
+    body = _response_body('{"outcome": "ADVICE", "text": "try memoizing this"}')
+
+    assert parse_judge_response(body) == "advice"
+
+
+def test_parses_a_question_response_into_that_outcome():
+    body = _response_body('{"outcome": "QUESTION", "text": "what is the time complexity?"}')
+
+    assert parse_judge_response(body) == "question"
+
+
+def test_a_response_with_no_candidates_fails_safely_into_silence():
+    body = {"candidates": []}
+
+    assert parse_judge_response(body) == "silence"
+
+
+def test_a_response_missing_the_candidates_key_fails_safely_into_silence():
+    body = {}
+
+    assert parse_judge_response(body) == "silence"
+
+
+def test_a_text_part_that_is_not_json_fails_safely_into_silence():
+    body = _response_body("sure, here's my take: looks good!")
+
+    assert parse_judge_response(body) == "silence"
+
+
+def test_a_json_text_part_with_an_unrecognized_outcome_value_fails_safely_into_silence():
+    body = _response_body('{"outcome": "MAYBE", "text": "unsure"}')
+
+    assert parse_judge_response(body) == "silence"
+
+
+def test_a_json_text_part_missing_the_outcome_key_fails_safely_into_silence():
+    body = _response_body('{"text": "no outcome field here"}')
+
+    assert parse_judge_response(body) == "silence"
+
+
+def test_a_non_dict_body_fails_safely_into_silence():
+    assert parse_judge_response(None) == "silence"
+    assert parse_judge_response("not a dict") == "silence"
+
+
+def test_a_json_text_part_wrapped_in_a_markdown_code_fence_still_parses():
+    body = _response_body('```json\n{"outcome": "ADVICE", "text": "use a hash map"}\n```')
+
+    assert parse_judge_response(body) == "advice"
+
+
+def test_constructing_the_provider_without_an_api_key_raises_clearly(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    with pytest.raises(MissingAPIKeyError):
+        GeminiFlashProvider(http_post=lambda url, json, headers: None)
+
+
+class FakeHttpResponse:
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+class FakeHttpPost:
+    def __init__(self, response=None, exception=None):
+        self._response = response
+        self._exception = exception
+        self.calls = []
+
+    def __call__(self, url, json, headers):
+        self.calls.append({"url": url, "json": json, "headers": headers})
+        if self._exception is not None:
+            raise self._exception
+        return self._response
+
+
+def test_judge_parses_a_successful_response_into_the_matching_outcome():
+    canned_body = _response_body('{"outcome": "QUESTION", "text": "what approach are you taking?"}')
+    http_post = FakeHttpPost(response=FakeHttpResponse(200, canned_body))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    outcome = provider.judge(image=b"fake-png-bytes")
+
+    assert outcome == "question"
+    assert len(http_post.calls) == 1
+
+
+def test_judge_sends_the_image_base64_encoded_and_the_api_key_in_headers():
+    canned_body = _response_body('{"outcome": "SILENCE", "text": ""}')
+    http_post = FakeHttpPost(response=FakeHttpResponse(200, canned_body))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    provider.judge(image=b"fake-png-bytes")
+
+    call = http_post.calls[0]
+    assert call["headers"]["x-goog-api-key"] == "test-key"
+    parts = call["json"]["contents"][0]["parts"]
+    image_part = next(p for p in parts if "inline_data" in p)
+    assert base64.b64decode(image_part["inline_data"]["data"]) == b"fake-png-bytes"
+
+
+def test_a_network_error_fails_safely_into_silence_without_raising():
+    http_post = FakeHttpPost(exception=ConnectionError("network unreachable"))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    outcome = provider.judge(image=b"fake-png-bytes")
+
+    assert outcome == "silence"
+
+
+def test_a_rate_limit_429_response_fails_safely_into_silence_without_raising():
+    http_post = FakeHttpPost(response=FakeHttpResponse(429, {"error": "rate limited"}))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    outcome = provider.judge(image=b"fake-png-bytes")
+
+    assert outcome == "silence"
+
+
+def test_a_server_error_response_fails_safely_into_silence_without_raising():
+    http_post = FakeHttpPost(response=FakeHttpResponse(500, {"error": "internal"}))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    outcome = provider.judge(image=b"fake-png-bytes")
+
+    assert outcome == "silence"
