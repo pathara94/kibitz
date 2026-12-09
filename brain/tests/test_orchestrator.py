@@ -1,14 +1,14 @@
-from kibitz_brain.orchestrator import JudgeLoop
+from kibitz_brain.orchestrator import JudgeLoop, JudgeResult
 
 
 class FakeProvider:
-    def __init__(self, outcome):
-        self._outcome = outcome
+    def __init__(self, outcome, text=""):
+        self._result = JudgeResult(outcome, text)
         self.judge_calls = 0
 
     def judge(self, image):
         self.judge_calls += 1
-        return self._outcome
+        return self._result
 
 
 class FakeTransport:
@@ -50,38 +50,42 @@ def test_a_silence_judgement_does_not_speak():
     assert transport.sent == []
 
 
-def test_an_acknowledgement_judgement_speaks_that_outcome():
-    provider = FakeProvider("acknowledgement")
+def test_an_acknowledgement_judgement_speaks_that_outcome_and_its_text():
+    provider = FakeProvider("acknowledgement", "nice work on that refactor")
     transport = FakeTransport()
     loop = JudgeLoop(provider, transport, FakeClock(), FakeRng(0))
 
     loop.on_glance(image="screenshot")
 
-    assert transport.sent == [{"type": "speak", "outcome": "acknowledgement"}]
+    assert transport.sent == [
+        {"type": "speak", "outcome": "acknowledgement", "text": "nice work on that refactor"}
+    ]
 
 
-def test_an_advice_judgement_speaks_that_outcome():
-    provider = FakeProvider("advice")
+def test_an_advice_judgement_speaks_that_outcome_and_its_text():
+    provider = FakeProvider("advice", "try memoizing this")
     transport = FakeTransport()
     loop = JudgeLoop(provider, transport, FakeClock(), FakeRng(0))
 
     loop.on_glance(image="screenshot")
 
-    assert transport.sent == [{"type": "speak", "outcome": "advice"}]
+    assert transport.sent == [{"type": "speak", "outcome": "advice", "text": "try memoizing this"}]
 
 
-def test_a_question_judgement_speaks_that_outcome():
-    provider = FakeProvider("question")
+def test_a_question_judgement_speaks_that_outcome_and_its_text():
+    provider = FakeProvider("question", "what's the time complexity here?")
     transport = FakeTransport()
     loop = JudgeLoop(provider, transport, FakeClock(), FakeRng(0))
 
     loop.on_glance(image="screenshot")
 
-    assert transport.sent == [{"type": "speak", "outcome": "question"}]
+    assert transport.sent == [
+        {"type": "speak", "outcome": "question", "text": "what's the time complexity here?"}
+    ]
 
 
 def test_a_non_silence_outcome_enters_cooldown_that_drops_the_next_glance():
-    provider = FakeProvider("advice")
+    provider = FakeProvider("advice", "take a short break")
     transport = FakeTransport()
     clock = FakeClock(now=1000.0)
     loop = JudgeLoop(provider, transport, clock, FakeRng(0))
@@ -90,7 +94,7 @@ def test_a_non_silence_outcome_enters_cooldown_that_drops_the_next_glance():
     loop.on_glance(image="screenshot")  # should be silently dropped
 
     assert provider.judge_calls == 1
-    assert transport.sent == [{"type": "speak", "outcome": "advice"}]
+    assert transport.sent == [{"type": "speak", "outcome": "advice", "text": "take a short break"}]
 
 
 def test_in_cooldown_reflects_whether_a_reply_or_timeout_is_still_pending():

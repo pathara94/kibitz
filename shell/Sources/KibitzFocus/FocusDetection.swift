@@ -66,13 +66,31 @@ public enum FocusDetection {
     /// active tab URL) to a `Focus` value. `nil` when no frontmost app is
     /// detected.
     public static func currentFocus() -> Focus? {
+        currentFocusWithBundleID()?.focus
+    }
+
+    /// Like `currentFocus()`, but also returns the bundle ID of that same
+    /// `NSWorkspace` snapshot — the bundle ID a subsequent capture call
+    /// should use. `Focus.site` only carries the browser's human-readable
+    /// name (e.g. "chrome"), not its bundle ID, so a caller that needs both
+    /// must get them from one query, not two: querying `NSWorkspace` a
+    /// second time after the AppleScript round-trip in
+    /// `activeTabURL`/the allowlist check (as an earlier version of this
+    /// function's capture-bundle-ID counterpart did) would open a second
+    /// window for the frontmost app to change between detection and
+    /// capture, compounding the Check-then-capture race kibitz-v0-spec.md
+    /// already names as an accepted risk, in a way that's strictly worse
+    /// than necessary. Shared by `kibitz-glance-check` (ticket #5) and
+    /// `kibitz-glance-loop` (ticket #8) so neither re-derives this
+    /// differently.
+    public static func currentFocusWithBundleID() -> (focus: Focus, bundleID: String)? {
         guard let frontmostApp = NSWorkspace.shared.frontmostApplication,
               let bundleID = frontmostApp.bundleIdentifier else {
             return nil
         }
         if let browserName = knownBrowsers[bundleID], let url = activeTabURL(forBrowserBundleID: bundleID) {
-            return .site(browser: browserName, url: url)
+            return (.site(browser: browserName, url: url), bundleID)
         }
-        return .app(bundleID: bundleID)
+        return (.app(bundleID: bundleID), bundleID)
     }
 }

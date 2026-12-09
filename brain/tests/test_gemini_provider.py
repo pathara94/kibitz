@@ -2,6 +2,7 @@ import base64
 
 import pytest
 
+from kibitz_brain.orchestrator import JudgeResult
 from kibitz_brain.providers.gemini import GeminiFlashProvider, MissingAPIKeyError, parse_judge_response
 
 
@@ -9,69 +10,69 @@ def _response_body(text):
     return {"candidates": [{"content": {"parts": [{"text": text}]}}]}
 
 
-def test_parses_an_acknowledgement_response_into_that_outcome():
+def test_parses_an_acknowledgement_response_into_that_outcome_and_its_text():
     body = _response_body('{"outcome": "ACKNOWLEDGEMENT", "text": "nice work"}')
 
-    assert parse_judge_response(body) == "acknowledgement"
+    assert parse_judge_response(body) == JudgeResult("acknowledgement", "nice work")
 
 
 def test_parses_a_silence_response_into_that_outcome():
     body = _response_body('{"outcome": "SILENCE", "text": ""}')
 
-    assert parse_judge_response(body) == "silence"
+    assert parse_judge_response(body) == JudgeResult("silence", "")
 
 
-def test_parses_an_advice_response_into_that_outcome():
+def test_parses_an_advice_response_into_that_outcome_and_its_text():
     body = _response_body('{"outcome": "ADVICE", "text": "try memoizing this"}')
 
-    assert parse_judge_response(body) == "advice"
+    assert parse_judge_response(body) == JudgeResult("advice", "try memoizing this")
 
 
-def test_parses_a_question_response_into_that_outcome():
+def test_parses_a_question_response_into_that_outcome_and_its_text():
     body = _response_body('{"outcome": "QUESTION", "text": "what is the time complexity?"}')
 
-    assert parse_judge_response(body) == "question"
+    assert parse_judge_response(body) == JudgeResult("question", "what is the time complexity?")
 
 
 def test_a_response_with_no_candidates_fails_safely_into_silence():
     body = {"candidates": []}
 
-    assert parse_judge_response(body) == "silence"
+    assert parse_judge_response(body) == JudgeResult("silence", "")
 
 
 def test_a_response_missing_the_candidates_key_fails_safely_into_silence():
     body = {}
 
-    assert parse_judge_response(body) == "silence"
+    assert parse_judge_response(body) == JudgeResult("silence", "")
 
 
 def test_a_text_part_that_is_not_json_fails_safely_into_silence():
     body = _response_body("sure, here's my take: looks good!")
 
-    assert parse_judge_response(body) == "silence"
+    assert parse_judge_response(body) == JudgeResult("silence", "")
 
 
 def test_a_json_text_part_with_an_unrecognized_outcome_value_fails_safely_into_silence():
     body = _response_body('{"outcome": "MAYBE", "text": "unsure"}')
 
-    assert parse_judge_response(body) == "silence"
+    assert parse_judge_response(body) == JudgeResult("silence", "")
 
 
 def test_a_json_text_part_missing_the_outcome_key_fails_safely_into_silence():
     body = _response_body('{"text": "no outcome field here"}')
 
-    assert parse_judge_response(body) == "silence"
+    assert parse_judge_response(body) == JudgeResult("silence", "")
 
 
 def test_a_non_dict_body_fails_safely_into_silence():
-    assert parse_judge_response(None) == "silence"
-    assert parse_judge_response("not a dict") == "silence"
+    assert parse_judge_response(None) == JudgeResult("silence", "")
+    assert parse_judge_response("not a dict") == JudgeResult("silence", "")
 
 
 def test_a_json_text_part_wrapped_in_a_markdown_code_fence_still_parses():
     body = _response_body('```json\n{"outcome": "ADVICE", "text": "use a hash map"}\n```')
 
-    assert parse_judge_response(body) == "advice"
+    assert parse_judge_response(body) == JudgeResult("advice", "use a hash map")
 
 
 def test_constructing_the_provider_without_an_api_key_raises_clearly(monkeypatch):
@@ -103,14 +104,14 @@ class FakeHttpPost:
         return self._response
 
 
-def test_judge_parses_a_successful_response_into_the_matching_outcome():
+def test_judge_parses_a_successful_response_into_the_matching_outcome_and_its_text():
     canned_body = _response_body('{"outcome": "QUESTION", "text": "what approach are you taking?"}')
     http_post = FakeHttpPost(response=FakeHttpResponse(200, canned_body))
     provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
 
-    outcome = provider.judge(image=b"fake-png-bytes")
+    result = provider.judge(image=b"fake-png-bytes")
 
-    assert outcome == "question"
+    assert result == JudgeResult("question", "what approach are you taking?")
     assert len(http_post.calls) == 1
 
 
@@ -132,24 +133,24 @@ def test_a_network_error_fails_safely_into_silence_without_raising():
     http_post = FakeHttpPost(exception=ConnectionError("network unreachable"))
     provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
 
-    outcome = provider.judge(image=b"fake-png-bytes")
+    result = provider.judge(image=b"fake-png-bytes")
 
-    assert outcome == "silence"
+    assert result == JudgeResult("silence", "")
 
 
 def test_a_rate_limit_429_response_fails_safely_into_silence_without_raising():
     http_post = FakeHttpPost(response=FakeHttpResponse(429, {"error": "rate limited"}))
     provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
 
-    outcome = provider.judge(image=b"fake-png-bytes")
+    result = provider.judge(image=b"fake-png-bytes")
 
-    assert outcome == "silence"
+    assert result == JudgeResult("silence", "")
 
 
 def test_a_server_error_response_fails_safely_into_silence_without_raising():
     http_post = FakeHttpPost(response=FakeHttpResponse(500, {"error": "internal"}))
     provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
 
-    outcome = provider.judge(image=b"fake-png-bytes")
+    result = provider.judge(image=b"fake-png-bytes")
 
-    assert outcome == "silence"
+    assert result == JudgeResult("silence", "")

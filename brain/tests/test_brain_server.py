@@ -1,16 +1,61 @@
 import base64
 import json
 import logging
+import random
 import socket
 import tempfile
 import threading
 from pathlib import Path
 
 from kibitz_brain.ipc import BrainServer, NDJSONConnection, handle_one_message
+from kibitz_brain.orchestrator import JudgeLoop, JudgeResult
 
 
 def _socket_path() -> str:
     return str(Path(tempfile.mkdtemp()) / "kibitz.sock")
+
+
+class FakeProvider:
+    """Same style as brain/tests/test_orchestrator.py's fake: no real
+    Gemini call, just a canned `JudgeResult` per `judge()` call.
+    """
+
+    def __init__(self, outcome, text=""):
+        self._result = JudgeResult(outcome, text)
+        self.judge_calls = 0
+
+    def judge(self, image):
+        self.judge_calls += 1
+        return self._result
+
+
+class FakeClock:
+    def __init__(self, now=0.0):
+        self._now = now
+
+    def now(self):
+        return self._now
+
+    def advance(self, seconds):
+        self._now += seconds
+
+
+def _silent_judge_loop(transport):
+    """A JudgeLoop that never speaks, for tests that only exercise
+    ping/pong or glance-logging and don't care about judge outcomes.
+    `transport` is passed as-is (ticket #8: the real wiring in main.py
+    passes the connection itself, since it already satisfies the
+    `transport.send(dict)` port `speak` messages go out over).
+    """
+    return JudgeLoop(FakeProvider("silence"), transport, FakeClock(), random.Random())
+
+
+def _glance_message(image_bytes=b"\xde\xad\xbe\xef"):
+    return {
+        "type": "glance",
+        "identity": {"kind": "app", "bundle_id": "com.microsoft.VSCode"},
+        "image_base64": base64.b64encode(image_bytes).decode(),
+    }
 
 
 def test_server_accepts_a_client_and_handles_one_ping_pong():
@@ -19,7 +64,7 @@ def test_server_accepts_a_client_and_handles_one_ping_pong():
 
     def serve_one():
         conn = server.accept()
-        handle_one_message(conn)
+        handle_one_message(conn, _silent_judge_loop(conn))
 
     thread = threading.Thread(target=serve_one)
     thread.start()
@@ -40,7 +85,7 @@ def test_server_accepts_a_second_client_after_the_first_disconnects():
 
     def serve_one():
         conn = server.accept()
-        handle_one_message(conn)
+        handle_one_message(conn, _silent_judge_loop(conn))
 
     first_thread = threading.Thread(target=serve_one)
     first_thread.start()
@@ -71,7 +116,7 @@ def test_server_logs_a_received_glance_with_identity_and_image_size(caplog):
 
     def serve_one():
         conn = server.accept()
-        handle_one_message(conn)
+        handle_one_message(conn, _silent_judge_loop(conn))
 
     thread = threading.Thread(target=serve_one)
     thread.start()
@@ -103,7 +148,7 @@ def test_server_rebinds_cleanly_over_a_stale_socket_file():
 
     def serve_one():
         conn = second.accept()
-        handle_one_message(conn)
+        handle_one_message(conn, _silent_judge_loop(conn))
 
     thread = threading.Thread(target=serve_one)
     thread.start()
@@ -116,3 +161,80 @@ def test_server_rebinds_cleanly_over_a_stale_socket_file():
 
     thread.join(timeout=2)
     assert reply == {"type": "pong"}
+
+
+def test_a_glance_flows_through_a_real_judge_loop_and_speaks_the_judged_outcome():
+    """Catches: a `glance` message really is handed to `JudgeLoop.on_glance`
+    (not just logged) — a non-silence outcome produces a real `speak`
+    message back to the Shell, carrying the provider's outcome and text.
+    """
+    path = _socket_path()
+    server = BrainServer(path)
+    provider = FakeProvider("advice", "try memoizing this")
+
+    def serve_one():
+        conn = server.accept()
+        judge_loop = JudgeLoop(provider, conn, FakeClock(now=1000.0), random.Random())
+        handle_one_message(conn, judge_loop)
+
+    thread = threading.Thread(target=serve_one)
+    thread.start()
+
+    client_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client_sock.connect(path)
+    client = NDJSONConnection(client_sock)
+    client.send(_glance_message())
+    reply = client.receive()
+
+    thread.join(timeout=2)
+    assert reply == {"type": "speak", "outcome": "advice", "text": "try memoizing this"}
+
+
+def test_cooldown_persists_across_multiple_glances_on_one_connection():
+    """Catches the core of this ticket's seam 2: a single `JudgeLoop`
+    instance, constructed once for the connection's lifetime (not
+    reconstructed per message), carries its Cooldown state across multiple
+    `glance` messages on the same connection — so a second glance arriving
+    while still in Cooldown is dropped before it ever reaches the provider,
+    and no second `speak` message is sent.
+    """
+    path = _socket_path()
+    server = BrainServer(path)
+    provider = FakeProvider("advice", "take a short break")
+    clock = FakeClock(now=1000.0)
+
+    def serve_two():
+        conn = server.accept()
+        judge_loop = JudgeLoop(provider, conn, clock, random.Random())
+        handle_one_message(conn, judge_loop)  # glance #1: advice -> speaks, enters cooldown
+        handle_one_message(conn, judge_loop)  # glance #2: same judge_loop -> dropped by cooldown
+
+    thread = threading.Thread(target=serve_two)
+    thread.start()
+
+    client_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client_sock.connect(path)
+    client = NDJSONConnection(client_sock)
+    client.send(_glance_message())
+    first_reply = client.receive()
+    client.send(_glance_message())
+
+    thread.join(timeout=2)
+
+    assert first_reply == {"type": "speak", "outcome": "advice", "text": "take a short break"}
+    # The provider was only ever consulted once: the second glance was
+    # dropped by JudgeLoop.on_glance's cooldown check before calling
+    # provider.judge at all -- proof the same stateful JudgeLoop handled
+    # both messages, not a fresh one per message.
+    assert provider.judge_calls == 1
+
+    # No second `speak` message: either nothing more arrives within the
+    # window (still-blocked read -> timeout) or the server thread's
+    # connection object is torn down once `serve_two` returns, closing the
+    # socket (-> an empty read, i.e. EOF). Either way, no data was sent.
+    client_sock.settimeout(0.3)
+    try:
+        trailing_data = client_sock.recv(4096)
+    except socket.timeout:
+        trailing_data = b""
+    assert trailing_data == b""

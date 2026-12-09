@@ -1,8 +1,26 @@
+from typing import NamedTuple
+
 SILENCE = "silence"
 
 COOLDOWN_DURATION_SECONDS = 600.0  # ~10 minutes, per kibitz-v0-spec.md Cadence defaults
 GLANCE_INTERVAL_MIN_SECONDS = 120.0  # ~2 minutes
 GLANCE_INTERVAL_MAX_SECONDS = 480.0  # ~8 minutes
+
+
+class JudgeResult(NamedTuple):
+    """What `provider.judge(image)` returns (ticket #8): the four-outcome
+    Judge taxonomy (per GLOSSARY.md) plus the spoken text that goes with it.
+
+    A bare outcome string (the pre-#8 contract) was enough while nothing
+    ever read the judge's actual words, but a non-silence outcome needs real
+    text to put in the Shell's chat bubble rather than the literal word
+    "advice" — see `JudgeLoop.on_glance`, which forwards `.text` into the
+    `speak` message it sends. `text` is meaningless (and ignored) when
+    `outcome == SILENCE`.
+    """
+
+    outcome: str
+    text: str
 
 
 class JudgeLoop:
@@ -32,10 +50,10 @@ class JudgeLoop:
     def on_glance(self, image) -> None:
         if self.in_cooldown():
             return
-        outcome = self._provider.judge(image)
-        if outcome == SILENCE:
+        result = self._provider.judge(image)
+        if result.outcome == SILENCE:
             return
-        self._transport.send({"type": "speak", "outcome": outcome})
+        self._transport.send({"type": "speak", "outcome": result.outcome, "text": result.text})
         self._cooldown_until = self._clock.now() + self._cooldown_duration_seconds
 
     def on_reply(self) -> None:

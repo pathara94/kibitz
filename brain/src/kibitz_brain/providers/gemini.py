@@ -10,11 +10,13 @@ reply with exactly one raw JSON object of the shape
     {"outcome": "SILENCE" | "ACKNOWLEDGEMENT" | "ADVICE" | "QUESTION", "text": "<string>"}
 A JSON object (rather than a bare keyword) was chosen so a later ticket can
 carry the "text" field through to the Shell's `speak` message without a
-second model call; only "outcome" is consumed by `judge()` today, since
-that's all JudgeLoop's provider interface requires. `parse_judge_response`
-tolerates a markdown code fence around the JSON (Gemini sometimes adds one
-despite the prompt) and fails safely into "silence" for anything else
-unparseable or unrecognized - never raising - per the acceptance criteria.
+second model call; as of ticket #8, both "outcome" and "text" are consumed
+by `judge()`, which returns a `kibitz_brain.orchestrator.JudgeResult(outcome,
+text)` - the shape `JudgeLoop.on_glance` expects (see orchestrator.py).
+`parse_judge_response` tolerates a markdown code fence around the JSON
+(Gemini sometimes adds one despite the prompt) and fails safely into
+`JudgeResult("silence", "")` for anything else unparseable or unrecognized -
+never raising - per the acceptance criteria.
 
 HTTP: the real call (`_http_post_via_urllib`) is hand-rolled on top of the
 standard library (`urllib.request`) rather than a third-party HTTP/SDK
@@ -35,7 +37,7 @@ import re
 import urllib.error
 import urllib.request
 
-from kibitz_brain.orchestrator import SILENCE
+from kibitz_brain.orchestrator import SILENCE, JudgeResult
 
 # NOTE: Gemini model ids/aliases are retired by Google on their own schedule
 # (e.g. gemini-1.5-flash's "-002" target was retired 2025-09-24) and this
@@ -81,13 +83,15 @@ _VALID_OUTCOMES = {"silence", "acknowledgement", "advice", "question"}
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
 
 
-def parse_judge_response(body: dict) -> str:
-    """Parse a raw Gemini `generateContent` response body into one of the
-    four Judge outcomes (per GLOSSARY.md / kibitz-v0-spec.md).
+def parse_judge_response(body: dict) -> JudgeResult:
+    """Parse a raw Gemini `generateContent` response body into a
+    `JudgeResult` (outcome + spoken text), per GLOSSARY.md / kibitz-v0-spec.md's
+    four-outcome Judge taxonomy.
 
     See the module docstring for the exact prompt/response contract. Any
-    response that doesn't match the contract fails safely into "silence"
-    rather than raising, per ticket #7's acceptance criteria.
+    response that doesn't match the contract fails safely into
+    `JudgeResult("silence", "")` rather than raising, per ticket #7's
+    acceptance criteria (extended to the full result shape by ticket #8).
     """
     try:
         text = body["candidates"][0]["content"]["parts"][0]["text"]
@@ -96,11 +100,14 @@ def parse_judge_response(body: dict) -> str:
             text = fence_match.group(1)
         payload = json.loads(text)
         outcome = payload["outcome"].lower()
+        spoken_text = payload.get("text", "")
     except (KeyError, IndexError, TypeError, ValueError, AttributeError):
-        return SILENCE
+        return JudgeResult(SILENCE, "")
     if outcome not in _VALID_OUTCOMES:
-        return SILENCE
-    return outcome
+        return JudgeResult(SILENCE, "")
+    if not isinstance(spoken_text, str):
+        spoken_text = ""
+    return JudgeResult(outcome, spoken_text)
 
 
 DEFAULT_HTTP_TIMEOUT_SECONDS = 10.0
@@ -158,12 +165,13 @@ class GeminiFlashProvider:
                 "without an API key. Set the GEMINI_API_KEY environment variable."
             )
 
-    def judge(self, image: bytes) -> str:
-        """Judge a screenshot via Gemini Flash, returning one of the four
-        outcome strings JudgeLoop expects. Never raises: a network error,
-        a non-200 response (including a 429 rate limit), or an unparseable
-        body all fail safely into "silence" rather than crashing the Brain
-        process, per ticket #7's acceptance criteria.
+    def judge(self, image: bytes) -> JudgeResult:
+        """Judge a screenshot via Gemini Flash, returning the `JudgeResult`
+        (outcome + spoken text) JudgeLoop expects (ticket #8). Never raises:
+        a network error, a non-200 response (including a 429 rate limit), or
+        an unparseable body all fail safely into `JudgeResult("silence", "")`
+        rather than crashing the Brain process, per ticket #7's acceptance
+        criteria.
         """
         body = {
             "contents": [
@@ -184,11 +192,11 @@ class GeminiFlashProvider:
         try:
             response = self._http_post(GEMINI_API_URL, body, headers)
         except Exception:
-            return SILENCE
+            return JudgeResult(SILENCE, "")
         if response.status_code != 200:
-            return SILENCE
+            return JudgeResult(SILENCE, "")
         try:
             response_body = response.json()
         except Exception:
-            return SILENCE
+            return JudgeResult(SILENCE, "")
         return parse_judge_response(response_body)

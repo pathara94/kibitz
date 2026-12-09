@@ -52,31 +52,61 @@ class MalformedGlance(Exception):
     """
 
 
-def summarize_glance(message: dict) -> dict:
-    """Pure extraction for a `glance` message: identity plus the decoded
-    image's byte length (not the image bytes themselves — the Brain only
-    logs receipt for now, per ticket #5; judging the image comes later).
+def decode_glance_image(message: dict) -> bytes:
+    """Decodes a `glance` message's base64-encoded `image_base64` field into
+    raw image bytes, ready to hand to `JudgeLoop.on_glance` (ticket #8).
+    Raises `MalformedGlance` if the field isn't valid base64, so one bad
+    message from the Shell can't take down the whole Brain process.
     """
-    identity = message.get("identity", {})
     try:
-        image_bytes = base64.b64decode(message.get("image_base64", ""), validate=True)
+        return base64.b64decode(message.get("image_base64", ""), validate=True)
     except binascii.Error as exc:
         raise MalformedGlance(str(exc)) from exc
+
+
+def summarize_glance(message: dict) -> dict:
+    """Pure extraction for a `glance` message: identity plus the decoded
+    image's byte length. `handle_one_message` no longer calls this directly
+    (it logs identity/length from its own single `decode_glance_image` call
+    instead, to avoid decoding the image twice) — kept as its own tested,
+    standalone utility for anything else that wants a cheap summary of a
+    `glance` message without the full decoded bytes.
+    """
+    identity = message.get("identity", {})
+    image_bytes = decode_glance_image(message)
     return {"identity": identity, "image_bytes": len(image_bytes)}
 
 
-def handle_one_message(conn: NDJSONConnection) -> None:
+def handle_one_message(conn: NDJSONConnection, judge_loop) -> None:
+    """Receives and dispatches exactly one NDJSON message from `conn`.
+
+    `judge_loop` is one `JudgeLoop` (see orchestrator.py) constructed once
+    per accepted Shell connection — not once per message — by the caller
+    (`main.serve_forever`, or a test harness), so Cooldown state persists
+    correctly across every glance taken on this connection (ticket #8).
+    """
     message = conn.receive()
-    if message.get("type") == "ping":
+    message_type = message.get("type")
+    if message_type == "ping":
         conn.send({"type": "pong"})
-    elif message.get("type") == "glance":
+    elif message_type == "glance":
         try:
-            summary = summarize_glance(message)
+            image_bytes = decode_glance_image(message)
         except MalformedGlance as exc:
             logger.warning("dropped malformed glance message: %s", exc)
             return
+        # Decoded once above (not via summarize_glance, which would decode
+        # a second time) -- `image_bytes` doubles as the length logged below
+        # and the bytes `judge_loop.on_glance` judges.
         logger.info(
             "received glance: identity=%s image_bytes=%d",
-            summary["identity"],
-            summary["image_bytes"],
+            message.get("identity", {}),
+            len(image_bytes),
         )
+        # on_glance internally sends `speak` over `conn` for a non-silence
+        # outcome and manages Cooldown; nothing further to do here.
+        judge_loop.on_glance(image_bytes)
+    elif message_type == "user_reply":
+        # Clears Cooldown immediately (per kibitz-v0-spec.md's Cadence
+        # defaults); harmless no-op if no Cooldown is active.
+        judge_loop.on_reply()
