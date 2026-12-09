@@ -238,3 +238,70 @@ def test_cooldown_persists_across_multiple_glances_on_one_connection():
     except socket.timeout:
         trailing_data = b""
     assert trailing_data == b""
+
+
+def test_user_reply_during_cooldown_clears_it_and_lets_the_next_glance_through(caplog):
+    """Ticket #11: a `user_reply` received while in Cooldown clears it
+    immediately (per kibitz-v0-spec.md's Cadence defaults), so the next
+    `glance` on the same connection reaches the provider again instead of
+    being dropped — unlike test_cooldown_persists_across_multiple_glances_
+    on_one_connection above, where no reply arrives and the second glance
+    stays dropped.
+    """
+    path = _socket_path()
+    server = BrainServer(path)
+    provider = FakeProvider("advice", "take a short break")
+    clock = FakeClock(now=1000.0)
+
+    def serve_three():
+        conn = server.accept()
+        judge_loop = JudgeLoop(provider, conn, clock, random.Random())
+        handle_one_message(conn, judge_loop)  # glance #1: advice -> speaks, enters cooldown
+        with caplog.at_level(logging.INFO):
+            handle_one_message(conn, judge_loop)  # user_reply: clears cooldown
+        handle_one_message(conn, judge_loop)  # glance #2: cooldown cleared -> reaches provider again
+
+    thread = threading.Thread(target=serve_three)
+    thread.start()
+
+    client_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client_sock.connect(path)
+    client = NDJSONConnection(client_sock)
+    client.send(_glance_message())
+    first_reply = client.receive()
+    client.send({"type": "user_reply", "transcript": "sure, let's try that"})
+    client.send(_glance_message())
+    second_reply = client.receive()
+
+    thread.join(timeout=2)
+
+    assert first_reply == {"type": "speak", "outcome": "advice", "text": "take a short break"}
+    assert second_reply == {"type": "speak", "outcome": "advice", "text": "take a short break"}
+    assert provider.judge_calls == 2
+    assert any("user_reply" in record.message for record in caplog.records)
+
+
+def test_user_reply_outside_cooldown_is_logged_and_does_not_crash(caplog):
+    """Ticket #11: a `user_reply` with no pending question (Cooldown
+    already inactive) must not crash or misbehave -- just get logged.
+    """
+    path = _socket_path()
+    server = BrainServer(path)
+
+    def serve_one():
+        conn = server.accept()
+        judge_loop = JudgeLoop(FakeProvider("silence"), conn, FakeClock(), random.Random())
+        with caplog.at_level(logging.INFO):
+            handle_one_message(conn, judge_loop)
+
+    thread = threading.Thread(target=serve_one)
+    thread.start()
+
+    client_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client_sock.connect(path)
+    client = NDJSONConnection(client_sock)
+    client.send({"type": "user_reply", "transcript": "hello?"})
+
+    thread.join(timeout=2)  # no exception propagates out of the server thread
+
+    assert any("user_reply" in record.message for record in caplog.records)

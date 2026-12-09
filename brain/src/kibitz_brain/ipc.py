@@ -107,6 +107,17 @@ def handle_one_message(conn: NDJSONConnection, judge_loop) -> None:
         # outcome and manages Cooldown; nothing further to do here.
         judge_loop.on_glance(image_bytes)
     elif message_type == "user_reply":
+        was_in_cooldown = judge_loop.in_cooldown()
         # Clears Cooldown immediately (per kibitz-v0-spec.md's Cadence
         # defaults); harmless no-op if no Cooldown is active.
         judge_loop.on_reply()
+        # Logs receipt only -- never the transcript text itself. STT already
+        # keeps audio on-device (requiresOnDeviceRecognition, per
+        # kibitz-v0-spec.md's Voice I/O decision) specifically to avoid
+        # persisting what the user said; writing the transcript into an
+        # application log would reintroduce exactly that durable copy.
+        logger.info(
+            "received user_reply: transcript_length=%d cooldown_cleared=%s",
+            len(message.get("transcript", "")),
+            was_in_cooldown,
+        )
