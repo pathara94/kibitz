@@ -15,6 +15,29 @@ public enum Client {
     /// null-termination, so the path (in UTF-8 bytes) must fit in 103.
     private static let maxSocketPathBytes = 103
 
+    /// The default Brain socket path, shared by every executable that
+    /// connects to it so none of them can drift from the others.
+    public static let defaultSocketPath = NSHomeDirectory() + "/.kibitz/run/kibitz.sock"
+
+    /// Repeatedly attempts `connect(path:)`, with a fixed short delay between
+    /// attempts, up to `maxAttempts`. Returns `nil` (rather than throwing) if
+    /// the Brain was never reachable, so callers can decide how to report
+    /// that. Shared so a future change to the retry/backoff policy only
+    /// needs to happen once.
+    public static func connectWithRetry(path: String, maxAttempts: Int = 20) -> NDJSONConnection? {
+        var attempt = 0
+        while true {
+            attempt += 1
+            if let connection = try? connect(path: path) {
+                return connection
+            }
+            if attempt >= maxAttempts {
+                return nil
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+    }
+
     public static func connect(path: String) throws -> NDJSONConnection {
         guard path.utf8.count <= maxSocketPathBytes else {
             throw SocketPathTooLong(path: path)

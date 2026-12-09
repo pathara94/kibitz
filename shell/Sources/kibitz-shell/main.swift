@@ -1,26 +1,13 @@
 import Foundation
 import KibitzIPC
 
-let defaultSocketPath = NSHomeDirectory() + "/.kibitz/run/kibitz.sock"
-let socketPath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : defaultSocketPath
-
-func connectWithRetry(path: String, maxAttempts: Int = 20) -> NDJSONConnection {
-    var attempt = 0
-    while true {
-        attempt += 1
-        if let connection = try? Client.connect(path: path) {
-            return connection
-        }
-        if attempt >= maxAttempts {
-            print("kibitz-shell: could not reach Brain at \(path) after \(maxAttempts) attempts")
-            exit(1)
-        }
-        Thread.sleep(forTimeInterval: 0.25)
-    }
-}
+let socketPath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : Client.defaultSocketPath
 
 print("kibitz-shell: connecting to \(socketPath)")
-let connection = connectWithRetry(path: socketPath)
+guard let connection = Client.connectWithRetry(path: socketPath) else {
+    print("kibitz-shell: could not reach Brain at \(socketPath)")
+    exit(1)
+}
 
 do {
     try connection.send(["type": "ping"])

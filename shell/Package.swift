@@ -10,13 +10,16 @@ let package = Package(
         .target(name: "KibitzIPC"),
         .target(name: "KibitzAllowlist"),
         .target(name: "KibitzFocus", dependencies: ["KibitzAllowlist"]),
+        .target(name: "KibitzGlance", dependencies: ["KibitzAllowlist"]),
+        .target(name: "KibitzVoice"),
         .executableTarget(name: "kibitz-shell", dependencies: ["KibitzIPC"]),
         .executableTarget(name: "kibitz-gate-check", dependencies: ["KibitzAllowlist", "KibitzFocus"]),
         .executableTarget(name: "kibitz-menubar", dependencies: ["KibitzAllowlist", "KibitzFocus"]),
+        .executableTarget(name: "kibitz-glance-check", dependencies: ["KibitzAllowlist", "KibitzGlance", "KibitzIPC"]),
+        .executableTarget(name: "kibitz-voice-input", dependencies: ["KibitzVoice", "KibitzIPC"]),
         .testTarget(name: "KibitzIPCTests", dependencies: ["KibitzIPC"]),
         .testTarget(name: "KibitzAllowlistTests", dependencies: ["KibitzAllowlist"]),
-        .target(name: "KibitzGlance", dependencies: ["KibitzAllowlist"]),
-        .executableTarget(name: "kibitz-glance-check", dependencies: ["KibitzAllowlist", "KibitzGlance", "KibitzIPC"]),
         .testTarget(name: "KibitzGlanceTests", dependencies: ["KibitzGlance"]),
+        .testTarget(name: "KibitzVoiceTests", dependencies: ["KibitzVoice"]),
     ]
 )
