@@ -116,6 +116,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // `MicActivationController.init`, just from this side since
         // `voiceSession` has no reference back to `micController`.
         voiceSession.isLiveMicMode = { [weak micController] in micController?.mode == .liveMic }
+        // Ticket #24: routes the live, in-progress transcript into the
+        // same chat bubble `setUpGlanceLoop` already built (it always
+        // runs first, per `applicationDidFinishLaunching`'s call order,
+        // so `chatBubblePanel` is already set by the time this runs).
+        // Fires on whatever thread the Speech framework's completion
+        // closure happens to use, hence the hop to the main actor here.
+        voiceSession.onLiveTranscriptUpdate = { [weak self] transcript in
+            Task { @MainActor in
+                self?.chatBubblePanel?.showLiveTranscript(transcript)
+            }
+        }
         // Ticket #16: pushed immediately on every Settings change, rather
         // than `kibitz-voice-input`'s old `settingsPollTimer`.
         sharedSettings.subscribe { [weak micController] newSettings in

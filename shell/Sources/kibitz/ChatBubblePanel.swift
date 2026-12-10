@@ -75,6 +75,14 @@ final class ChatBubblePanel {
     private static let ambientFillColor = NSColor.windowBackgroundColor.withAlphaComponent(0.5)
     private static let ambientTextAlpha: CGFloat = 0.6
 
+    private static let normalFont = NSFont.systemFont(ofSize: 14)
+    /// Ticket #24: italic, so the live transcript preview is visibly
+    /// distinct from both a real comment and the ambient-filler tier at a
+    /// glance -- on top of `LiveTranscriptDisplay`'s "You: " text prefix,
+    /// which is what actually prevents it from reading as kibitz's own
+    /// words rather than yours.
+    private static let liveTranscriptFont = NSFontManager.shared.convert(normalFont, toHaveTrait: .italicFontMask)
+
     init() {
         let size = NSSize(width: 320, height: 90)
         panel = NSPanel(
@@ -128,6 +136,7 @@ final class ChatBubblePanel {
     func show(_ message: ChatBubbleMessage) {
         bubbleView.fillColor = Self.normalFillColor
         label.alphaValue = 1.0
+        label.font = Self.normalFont
         label.stringValue = message.text
         panel.orderFrontRegardless()
     }
@@ -141,7 +150,23 @@ final class ChatBubblePanel {
     func showAmbientCheckIn(_ message: AmbientCheckInMessage) {
         bubbleView.fillColor = Self.ambientFillColor
         label.alphaValue = Self.ambientTextAlpha
+        label.font = Self.normalFont
         label.stringValue = message.text
+        panel.orderFrontRegardless()
+    }
+
+    /// Shows the live, in-progress voice transcript (ticket #24) -- full
+    /// opacity/normal fill (it's active, not passive filler), but italic
+    /// and "You: "-prefixed (`LiveTranscriptDisplay`) so it's clearly
+    /// distinguishable from kibitz's own words. Replaces whatever was
+    /// shown before, same single-slot semantics as `show`; the *next*
+    /// real comment, ambient filler, or transcript update naturally
+    /// replaces this in turn.
+    func showLiveTranscript(_ transcript: String) {
+        bubbleView.fillColor = Self.normalFillColor
+        label.alphaValue = 1.0
+        label.font = Self.liveTranscriptFont
+        label.stringValue = LiveTranscriptDisplay.text(for: transcript)
         panel.orderFrontRegardless()
     }
 }

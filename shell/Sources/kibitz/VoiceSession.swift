@@ -43,6 +43,15 @@ final class VoiceSession {
     /// activates once this is actually hooked up.
     var isLiveMicMode: (() -> Bool)?
 
+    /// Called with each live, in-progress transcript as the Speech
+    /// framework delivers partial results (ticket #24) -- set by
+    /// `AppDelegate` to route into `ChatBubblePanel.showLiveTranscript`,
+    /// same injection pattern as `onFinished`/`isLiveMicMode`. May fire on
+    /// any thread (the recognition task's completion closure isn't
+    /// documented to run on a particular one); the caller is responsible
+    /// for hopping to the main actor before touching AppKit.
+    var onLiveTranscriptUpdate: ((String) -> Void)?
+
     init(connection: NDJSONConnection, speakingActivity: SpeakingActivity, allowlist: [AllowlistEntry]) {
         self.connection = connection
         self.speakingActivity = speakingActivity
@@ -101,11 +110,14 @@ final class VoiceSession {
             recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
                 guard let self else { return }
                 if let result {
-                    // Live transcript -> chat bubble stand-in (ticket #10's
-                    // scope; the real chat bubble doesn't show partials).
-                    print("kibitz: transcript: \(result.bestTranscription.formattedString)")
+                    // Ticket #24: routed into the real chat bubble now,
+                    // not just stdout -- ticket #10's original stdout
+                    // print was an explicit, scoped-out stand-in for this.
+                    let transcript = result.bestTranscription.formattedString
+                    print("kibitz: transcript: \(transcript)")
+                    self.onLiveTranscriptUpdate?(transcript)
                     if result.isFinal {
-                        self.finishListening(finalTranscript: result.bestTranscription.formattedString, endedWithError: false)
+                        self.finishListening(finalTranscript: transcript, endedWithError: false)
                     }
                 }
                 if let error {
