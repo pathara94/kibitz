@@ -14,6 +14,7 @@ let package = Package(
         .target(name: "KibitzVoice"),
         .target(name: "KibitzChat"),
         .target(name: "KibitzSettings"),
+        .target(name: "KibitzIcon"),
         .executableTarget(name: "kibitz-shell", dependencies: ["KibitzIPC"]),
         .executableTarget(name: "kibitz-gate-check", dependencies: ["KibitzAllowlist", "KibitzFocus"]),
         .executableTarget(
@@ -26,7 +27,7 @@ let package = Package(
             name: "kibitz",
             dependencies: [
                 "KibitzAllowlist", "KibitzFocus", "KibitzGlance", "KibitzIPC",
-                "KibitzChat", "KibitzSettings", "KibitzVoice",
+                "KibitzChat", "KibitzSettings", "KibitzVoice", "KibitzIcon",
             ]
         ),
         .testTarget(name: "KibitzIPCTests", dependencies: ["KibitzIPC"]),
@@ -35,5 +36,6 @@ let package = Package(
         .testTarget(name: "KibitzVoiceTests", dependencies: ["KibitzVoice"]),
         .testTarget(name: "KibitzChatTests", dependencies: ["KibitzChat"]),
         .testTarget(name: "KibitzSettingsTests", dependencies: ["KibitzSettings"]),
+        .testTarget(name: "KibitzIconTests", dependencies: ["KibitzIcon"]),
     ]
 )
