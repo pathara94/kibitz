@@ -1,6 +1,7 @@
 import AppKit
 import KibitzAllowlist
 import KibitzFocus
+import KibitzIcon
 import KibitzSettings
 
 /// The floating icon status indicator (ticket #6, revised in commit
@@ -19,6 +20,21 @@ final class FloatingIconController {
     private var timer: Timer?
     private var lastAppliedState: IconState?
 
+    /// The icon's fixed on-screen size -- also the canvas size
+    /// `FoxIconRenderer` draws into, so the fox always exactly fills it.
+    private let iconSize: NSSize
+
+    /// Ticket #22: the fox's idle-loop/reaction state machine (KibitzIcon,
+    /// pure and unit-tested) and the `Timer` that drives it every frame --
+    /// a separate, faster-ticking timer from `timer` above (which only
+    /// polls focus every 1.5s), since the idle animation must keep running
+    /// continuously regardless of how often the allowed/blocked state
+    /// itself actually changes.
+    private let animationState = IconAnimationState()
+    private var animationTimer: Timer?
+    private let animationStartReference = Date()
+    private var currentBadge: IconCategory = .blocked
+
     /// The settings panel (ticket #13), reachable by clicking the floating
     /// icon -- constructed lazily on first open and kept alive afterward
     /// rather than rebuilt every time, so its window controller (and its
@@ -30,6 +46,7 @@ final class FloatingIconController {
         self.sharedSettings = sharedSettings
 
         let size = NSSize(width: 44, height: 44)
+        self.iconSize = size
         panel = NSPanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -92,9 +109,37 @@ final class FloatingIconController {
         }
     }
 
-    /// Orders the icon on screen.
+    /// Orders the icon on screen, and starts the fox's continuous idle
+    /// animation (ticket #22) -- it keeps running for as long as the
+    /// icon is visible, independent of `startPolling`'s focus checks.
     func show() {
         panel.orderFrontRegardless()
+        startIconAnimation()
+    }
+
+    /// Ticks the fox's animation state at ~30fps and re-renders the
+    /// button's image. A separate, faster timer from the focus-polling
+    /// one in `startPolling`, since the idle loop (blink/wag/bob) must
+    /// keep animating continuously even while nothing about the
+    /// allowed/blocked state has changed.
+    private func startIconAnimation() {
+        guard animationTimer == nil else { return }
+        renderIcon()
+        animationTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.renderIcon()
+            }
+        }
+    }
+
+    /// Renders `animationState`'s pose at the current elapsed time onto
+    /// the button -- the one piece of ticket #22 that isn't covered by
+    /// `KibitzIconTests`, since it touches `NSButton`/`NSImage` directly
+    /// (see `FoxIconRenderer`'s doc comment for the same precedent).
+    private func renderIcon() {
+        let elapsed = Date().timeIntervalSince(animationStartReference)
+        let pose = animationState.pose(atTime: elapsed)
+        button.image = FoxIconRenderer.image(size: iconSize, pose: pose, badge: currentBadge)
     }
 
     /// Clicking the floating icon pops up a Settings/Quit menu.
@@ -145,21 +190,41 @@ final class FloatingIconController {
         lastAppliedState = state
     }
 
-    /// Renders an `IconState` onto the real floating icon's button -- the
-    /// one piece of this file that isn't covered by `IconStateTests`,
-    /// since it touches `NSButton` directly.
+    /// Applies an `IconState` to the real floating icon: updates the
+    /// tooltip, and feeds the allowed/blocked category into
+    /// `animationState` (KibitzIcon's pure, unit-tested state machine)
+    /// so it can kick off a one-shot reaction on a category change --
+    /// the detection logic here only needs to signal that a transition
+    /// happened, per ticket #22's brief, not know anything about
+    /// animation internals. The fox's own coloring never changes with
+    /// `state`; only `currentBadge` (and so the small badge
+    /// `FoxIconRenderer` draws) does. Partly covered by `IconStateTests`
+    /// (the pure `IconState`/category mapping); the actual
+    /// `NSButton`/tooltip update isn't, since it touches `NSButton`
+    /// directly (see `FoxIconRenderer`'s doc comment for the same
+    /// precedent elsewhere).
     private func apply(_ state: IconState) {
+        let category = Self.category(for: state)
+        animationState.updateCategory(category, atTime: Date().timeIntervalSince(animationStartReference))
+        currentBadge = category
+
         switch state {
         case .allowed(let identityLabel):
-            button.image = NSImage(systemSymbolName: "checkmark.shield.fill", accessibilityDescription: "Allowed")
-            button.image?.isTemplate = false
-            button.contentTintColor = .systemGreen
             button.toolTip = "kibitz: allowed — \(identityLabel)"
         case .blocked:
-            button.image = NSImage(systemSymbolName: "xmark.shield.fill", accessibilityDescription: "Blocked")
-            button.image?.isTemplate = false
-            button.contentTintColor = .systemRed
             button.toolTip = "kibitz: blocked"
+        }
+
+        // Re-render immediately so the badge/tooltip change (and any
+        // reaction it just triggered) shows up without waiting for the
+        // next animation tick.
+        renderIcon()
+    }
+
+    private static func category(for state: IconState) -> IconCategory {
+        switch state {
+        case .allowed: return .allowed
+        case .blocked: return .blocked
         }
     }
 }
