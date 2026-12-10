@@ -5,6 +5,7 @@ import KibitzAllowlist
 import KibitzChat
 import KibitzIPC
 import KibitzSettings
+import KibitzVoice
 import Speech
 
 /// The unified kibitz Shell app (ticket #16): one process providing every
@@ -30,6 +31,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var micController: MicActivationController?
     private var fnKeyEventTap: FnKeyEventTap?
     private var sharedSettings: SharedSettings?
+    /// Shared between `Speaker` and `VoiceSession` (ticket #23): the one
+    /// coordination point so kibitz's own TTS output is never transcribed
+    /// and sent back as a live-mic `user_reply`. Created once, up front,
+    /// since `setUpGlanceLoop` (which builds `Speaker`) and
+    /// `setUpVoiceInput` (which builds `VoiceSession`) are otherwise
+    /// independent setup paths with nothing else in common.
+    private let speakingActivity = SpeakingActivity()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let defaultAllowlistPath = NSHomeDirectory() + "/.kibitz/allowlist.yaml"
@@ -81,7 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let chatState = ChatBubbleState()
         let panel = ChatBubblePanel()
         chatBubblePanel = panel
-        let speaker = Speaker()
+        let speaker = Speaker(speakingActivity: speakingActivity)
         self.speaker = speaker
 
         let listener = ReplyListener(connection: connection, chatState: chatState, panel: panel, speaker: speaker)
@@ -94,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setUpVoiceInput(connection: NDJSONConnection, sharedSettings: SharedSettings) {
-        let voiceSession = VoiceSession(connection: connection)
+        let voiceSession = VoiceSession(connection: connection, speakingActivity: speakingActivity)
         self.voiceSession = voiceSession
 
         let micController = MicActivationController(
@@ -102,6 +110,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             initialMode: sharedSettings.current.micActivationMode
         )
         self.micController = micController
+        // Ticket #23: `VoiceSession` needs to know whether live-mic mode is
+        // currently selected to scope self-echo suppression to it --
+        // mirrors how `voiceSession.onFinished` is wired from inside
+        // `MicActivationController.init`, just from this side since
+        // `voiceSession` has no reference back to `micController`.
+        voiceSession.isLiveMicMode = { [weak micController] in micController?.mode == .liveMic }
         // Ticket #16: pushed immediately on every Settings change, rather
         // than `kibitz-voice-input`'s old `settingsPollTimer`.
         sharedSettings.subscribe { [weak micController] newSettings in

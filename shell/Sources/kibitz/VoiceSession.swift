@@ -8,8 +8,17 @@ import Speech
 /// Speech recognizer on `startListening()`, prints the live transcript as
 /// it updates, and on a final result sends the transcript to the Brain and
 /// tears down the audio session so a later double-tap can start a fresh one.
+///
+/// Ticket #23 (live-mic self-echo): in live-mic mode specifically, a final
+/// transcript that arrives while `Speaker` is speaking (or shortly after,
+/// per `SpeechSuppressionGate`'s trailing grace) is discarded instead of
+/// sent to the Brain as a `user_reply` -- see `finishListening`. Scoped to
+/// live-mic mode only (`isLiveMicMode`) because double-tap/long-press are
+/// user-gated: a deliberate key-press while/just-after kibitz speaks is
+/// still genuine user intent and must not be discarded.
 final class VoiceSession {
     private let connection: NDJSONConnection
+    private let speakingActivity: SpeakingActivity
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private let audioEngine = AVAudioEngine()
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -23,8 +32,16 @@ final class VoiceSession {
     /// looping for as long as that mode is selected (ticket #13).
     var onFinished: (() -> Void)?
 
-    init(connection: NDJSONConnection) {
+    /// Whether live-mic mode is currently selected -- set by
+    /// `MicActivationController` (which owns `mode`) right after it's
+    /// constructed, mirroring how `onFinished` is wired. `nil` (never
+    /// wired) is treated as "not live-mic", so suppression only ever
+    /// activates once this is actually hooked up.
+    var isLiveMicMode: (() -> Bool)?
+
+    init(connection: NDJSONConnection, speakingActivity: SpeakingActivity) {
         self.connection = connection
+        self.speakingActivity = speakingActivity
     }
 
     /// Serializes every mutation of the state above. The CGEventTap callback
@@ -116,6 +133,14 @@ final class VoiceSession {
             print("kibitz: stopped listening (mic inactive)")
 
             guard let finalTranscript, !finalTranscript.isEmpty else { return }
+
+            // Ticket #23: only in live-mic mode -- double-tap/long-press
+            // are user-gated, so a transcript arriving there is always
+            // genuine user intent regardless of what `Speaker` is doing.
+            if isLiveMicMode?() == true, speakingActivity.shouldSuppressTranscript() {
+                print("kibitz: discarding live-mic transcript captured while kibitz was speaking: \"\(finalTranscript)\"")
+                return
+            }
 
             let message = UserReplyMessage.build(transcript: finalTranscript)
             do {
