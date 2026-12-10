@@ -105,18 +105,18 @@ final class VoiceSession {
                     // scope; the real chat bubble doesn't show partials).
                     print("kibitz: transcript: \(result.bestTranscription.formattedString)")
                     if result.isFinal {
-                        self.finishListening(finalTranscript: result.bestTranscription.formattedString)
+                        self.finishListening(finalTranscript: result.bestTranscription.formattedString, endedWithError: false)
                     }
                 }
                 if let error {
                     print("kibitz: recognition ended: \(error)")
-                    self.finishListening(finalTranscript: nil)
+                    self.finishListening(finalTranscript: nil, endedWithError: true)
                 }
             }
         }
     }
 
-    private func finishListening(finalTranscript: String?) {
+    private func finishListening(finalTranscript: String?, endedWithError: Bool) {
         // `didStop` distinguishes "this call actually tore a session down"
         // from a spurious call on an already-stopped session, so
         // `onFinished` (below, called outside the lock) only fires for the
@@ -137,7 +137,30 @@ final class VoiceSession {
             recognitionTask = nil
             print("kibitz: stopped listening (mic inactive)")
 
-            guard let finalTranscript, !finalTranscript.isEmpty else { return }
+            guard let finalTranscript, !finalTranscript.isEmpty else {
+                // Ticket #19: a double-tap/long-press Fn session ending
+                // cleanly with no speech at all is itself a deliberate
+                // "check in on me" request -- live-mic is excluded since
+                // its continuous listening naturally ends with nothing
+                // said all the time; that's just ordinary silence, not a
+                // deliberate press, so it stays a no-op (unchanged).
+                //
+                // Code-review finding: `endedWithError` must gate this too
+                // -- a transient recognition failure (network hiccup,
+                // audio glitch) also arrives here as a `nil` transcript,
+                // and without this check it would be indistinguishable
+                // from a deliberate press, silently capturing and sending
+                // a screenshot on every such error instead of only on a
+                // genuine "said nothing" ending.
+                if isLiveMicMode?() != true, !endedWithError {
+                    let connection = self.connection
+                    let allowlist = self.allowlist
+                    Task { @MainActor in
+                        await Self.sendCheckInRequest(connection: connection, allowlist: allowlist)
+                    }
+                }
+                return
+            }
 
             let isLiveMic = isLiveMicMode?() == true
 
@@ -248,6 +271,34 @@ final class VoiceSession {
             print("kibitz: sent voice query (\(imageData.count) bytes image) to Brain: \"\(transcript)\"")
         } catch {
             print("kibitz: voice query capture/send failed: \(error)")
+        }
+    }
+
+    /// Ticket #19's on-demand trigger: a double-tap/long-press Fn session
+    /// that ended with no speech at all still sends a `check_in_request`
+    /// (fresh screenshot, no transcript -- there's none to send). Same
+    /// allowlist/capture-gate check as `sendVoiceQuery`, since this is
+    /// another real capture call site, but with no transcript to fall
+    /// back to a plain reply with on a blocked context -- there's simply
+    /// nothing to send there, silently.
+    @MainActor
+    private static func sendCheckInRequest(connection: NDJSONConnection, allowlist: [AllowlistEntry]) async {
+        guard let (focus, bundleID) = FocusDetection.currentFocusWithBundleID() else {
+            print("kibitz: check-in request: no frontmost app detected, dropping")
+            return
+        }
+        let decision = AllowlistMatch.evaluate(focus: focus, allowlist: allowlist)
+        guard CaptureGate.shouldCapture(for: decision) else {
+            print("kibitz: check-in request: blocked context, dropping (no screenshot sent)")
+            return
+        }
+        do {
+            let imageData = try await WindowCapture.captureFocusedWindowPNG(bundleID: bundleID)
+            let message = CheckInRequestMessage.build(imageData: imageData)
+            try connection.send(message)
+            print("kibitz: sent check-in request (\(imageData.count) bytes image) to Brain")
+        } catch {
+            print("kibitz: check-in request capture/send failed: \(error)")
         }
     }
 }

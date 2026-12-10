@@ -9,6 +9,13 @@ COOLDOWN_DURATION_SECONDS = 600.0  # ~10 minutes, per kibitz-v0-spec.md Cadence 
 GLANCE_INTERVAL_MIN_SECONDS = 120.0  # ~2 minutes
 GLANCE_INTERVAL_MAX_SECONDS = 480.0  # ~8 minutes
 
+# Ticket #19: the automatic ambient-filler path's minimum spacing between
+# occurrences -- "a few minutes" per the ticket's own guidance, not
+# independently tuned further. Deliberately not wired into `settings_update`
+# (unlike cooldown/cadence): this is a filler-tier nicety, not a user-facing
+# setting, for v0.
+AMBIENT_FILLER_MIN_SPACING_SECONDS = 180.0
+
 # Ticket #26: a provider error during `respond()` fails safely into
 # `JudgeResult(SILENCE, "")` -- the same fail-safe `judge()` already uses --
 # but unlike `on_glance`, `on_voice_query` can't just drop it: the user
@@ -52,12 +59,19 @@ class JudgeLoop:
         clock,
         rng,
         cooldown_duration_seconds: float = COOLDOWN_DURATION_SECONDS,
+        ambient_filler_min_spacing_seconds: float = AMBIENT_FILLER_MIN_SPACING_SECONDS,
     ):
         self._provider = provider
         self._transport = transport
         self._clock = clock
         self._rng = rng
         self._cooldown_duration_seconds = cooldown_duration_seconds
+        self._ambient_filler_min_spacing_seconds = ambient_filler_min_spacing_seconds
+        # Ticket #19: when the automatic filler last actually showed (not
+        # merely attempted) -- `None` means "never yet," so the very first
+        # eligible silence after connecting can show one immediately rather
+        # than waiting out a full spacing interval first.
+        self._last_ambient_filler_at = None
         # The timestamp Cooldown was entered at, not its precomputed end
         # time -- so a `set_cooldown_duration_seconds` call made *during* an
         # active Cooldown (ticket #13's `settings_update`) changes how much
@@ -82,10 +96,48 @@ class JudgeLoop:
             image, advice_count=self._advice_count, question_count=self._question_count
         )
         if result.outcome == SILENCE:
+            self._maybe_send_ambient_filler(image)
             return
         self._record_outcome(result.outcome)
         self._transport.send({"type": "speak", "outcome": result.outcome, "text": result.text})
         self._cooldown_started_at = self._clock.now()
+
+    def _maybe_send_ambient_filler(self, image) -> None:
+        """Ticket #19: on an otherwise-true-silence glance, shows a brief,
+        model-generated, varied encouragement instead -- but throttled to
+        `_ambient_filler_min_spacing_seconds`, so this doesn't fire on
+        every single silent glance (which, at a fast cadence, would be
+        exactly the naggy failure mode this is trying to avoid, just via
+        text instead of voice). Deliberately *not* gated by `in_cooldown()`
+        here -- `on_glance` already returned early above if Cooldown were
+        active, so by the time this runs, Cooldown is guaranteed clear.
+        """
+        now = self._clock.now()
+        if (
+            self._last_ambient_filler_at is not None
+            and now - self._last_ambient_filler_at < self._ambient_filler_min_spacing_seconds
+        ):
+            return
+        result = self._provider.check_in(image)
+        if result.outcome == SILENCE:
+            return  # provider error -- fail safe into nothing; this is filler, not owed.
+        self._last_ambient_filler_at = now
+        self._transport.send({"type": "ambient_check_in", "text": result.text})
+
+    def on_check_in_request(self, image) -> None:
+        """An on-demand check-in (double-tap/long-press Fn with no speech
+        captured at all, ticket #19) -- a deliberate user action, so unlike
+        the passive automatic filler above, never throttled and never
+        gated by/blocked by Cooldown. Also clears any existing Cooldown
+        immediately, mirroring `on_voice_query`'s exemption (ticket #26):
+        a deliberate Fn press is the same "the user is back" signal
+        Cooldown exists to wait for, whether or not they said anything.
+        """
+        self._cooldown_started_at = None
+        result = self._provider.check_in(image)
+        if result.outcome == SILENCE:
+            return  # provider error -- fail safe into nothing; filler tier, not a direct answer owed.
+        self._transport.send({"type": "ambient_check_in", "text": result.text})
 
     def on_voice_query(self, image, transcript: str) -> None:
         """A deliberate voice reply (double-tap/long-press Fn, ticket #26)

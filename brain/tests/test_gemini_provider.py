@@ -250,3 +250,48 @@ def test_a_rate_limit_429_response_during_respond_fails_safely_into_silence_with
     result = provider.respond(image=b"fake-png-bytes", transcript="hello?")
 
     assert result == JudgeResult("silence", "")
+
+
+# --- Ticket #19: check_in() ---
+
+
+def test_check_in_parses_a_successful_response_into_acknowledgement_and_its_text():
+    canned_body = _response_body('{"outcome": "ACKNOWLEDGEMENT", "text": "keep going"}')
+    http_post = FakeHttpPost(response=FakeHttpResponse(200, canned_body))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    result = provider.check_in(image=b"fake-png-bytes")
+
+    assert result == JudgeResult("acknowledgement", "keep going")
+
+
+def test_check_in_sends_the_image_base64_encoded_and_the_api_key_in_headers():
+    canned_body = _response_body('{"outcome": "ACKNOWLEDGEMENT", "text": "keep going"}')
+    http_post = FakeHttpPost(response=FakeHttpResponse(200, canned_body))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    provider.check_in(image=b"fake-png-bytes")
+
+    call = http_post.calls[0]
+    assert call["headers"]["x-goog-api-key"] == "test-key"
+    parts = call["json"]["contents"][0]["parts"]
+    image_part = next(p for p in parts if "inline_data" in p)
+    assert base64.b64decode(image_part["inline_data"]["data"]) == b"fake-png-bytes"
+
+
+def test_a_network_error_during_check_in_fails_safely_into_silence_without_raising():
+    http_post = FakeHttpPost(exception=ConnectionError("network unreachable"))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    result = provider.check_in(image=b"fake-png-bytes")
+
+    assert result == JudgeResult("silence", "")
+
+
+def test_a_rate_limit_429_response_during_check_in_fails_safely_into_silence_without_raising():
+    http_post = FakeHttpPost(response=FakeHttpResponse(429, {"error": "rate limited"}))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    result = provider.check_in(image=b"fake-png-bytes")
+
+    assert result == JudgeResult("silence", "")

@@ -2,12 +2,16 @@ from kibitz_brain.orchestrator import ACKNOWLEDGEMENT, VOICE_QUERY_ERROR_FALLBAC
 
 
 class FakeProvider:
-    def __init__(self, outcome, text=""):
+    def __init__(self, outcome, text="", check_in_outcome=None, check_in_text=""):
         self._result = JudgeResult(outcome, text)
+        self._check_in_result = (
+            JudgeResult(check_in_outcome, check_in_text) if check_in_outcome is not None else None
+        )
         self.judge_calls = 0
         self.judge_call_tallies = []
         self.respond_calls = 0
         self.respond_call_args = []
+        self.check_in_calls = 0
 
     def judge(self, image, advice_count=0, question_count=0):
         self.judge_calls += 1
@@ -18,6 +22,10 @@ class FakeProvider:
         self.respond_calls += 1
         self.respond_call_args.append((image, transcript, advice_count, question_count))
         return self._result
+
+    def check_in(self, image):
+        self.check_in_calls += 1
+        return self._check_in_result if self._check_in_result is not None else self._result
 
 
 class FakeTransport:
@@ -333,3 +341,147 @@ def test_acknowledgement_and_silence_outcomes_do_not_affect_the_tally():
     loop.on_voice_query(image="screenshot", transcript="hi")
 
     assert provider.respond_call_args[0][2:] == (0, 0)
+
+
+# --- Ticket #19: ambient filler (automatic, throttled) + on-demand check-in ---
+
+
+def test_a_silent_glance_sends_an_ambient_filler_when_none_has_been_shown_yet():
+    provider = FakeProvider("silence", check_in_outcome="acknowledgement", check_in_text="keep going")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(now=1000.0), FakeRng(0))
+
+    loop.on_glance(image="screenshot")
+
+    assert transport.sent == [{"type": "ambient_check_in", "text": "keep going"}]
+    assert provider.check_in_calls == 1
+    assert loop.in_cooldown() is False  # filler never starts Cooldown
+
+
+def test_a_second_silent_glance_within_the_spacing_window_is_not_shown_again():
+    provider = FakeProvider("silence", check_in_outcome="acknowledgement", check_in_text="keep going")
+    transport = FakeTransport()
+    clock = FakeClock(now=1000.0)
+    loop = JudgeLoop(provider, transport, clock, FakeRng(0), ambient_filler_min_spacing_seconds=180.0)
+
+    loop.on_glance(image="screenshot")  # shows a filler at t=1000
+    clock.advance(60.0)  # well within the 180s spacing window
+    loop.on_glance(image="screenshot")
+
+    assert transport.sent == [{"type": "ambient_check_in", "text": "keep going"}]
+    assert provider.check_in_calls == 1
+
+
+def test_a_silent_glance_after_the_spacing_window_elapses_shows_another_filler():
+    provider = FakeProvider("silence", check_in_outcome="acknowledgement", check_in_text="keep going")
+    transport = FakeTransport()
+    clock = FakeClock(now=1000.0)
+    loop = JudgeLoop(provider, transport, clock, FakeRng(0), ambient_filler_min_spacing_seconds=180.0)
+
+    loop.on_glance(image="screenshot")  # shows a filler at t=1000
+    clock.advance(180.0)  # exactly the spacing window
+    loop.on_glance(image="screenshot")
+
+    assert transport.sent == [
+        {"type": "ambient_check_in", "text": "keep going"},
+        {"type": "ambient_check_in", "text": "keep going"},
+    ]
+    assert provider.check_in_calls == 2
+
+
+def test_an_ambient_filler_provider_error_fails_safely_into_nothing_shown():
+    # check_in()'s own fail-safe signal, same convention as judge()/respond().
+    provider = FakeProvider("silence", check_in_outcome="silence")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(now=1000.0), FakeRng(0))
+
+    loop.on_glance(image="screenshot")
+
+    assert transport.sent == []
+
+
+def test_a_non_silence_glance_never_triggers_the_ambient_filler():
+    provider = FakeProvider("advice", "try this", check_in_outcome="acknowledgement", check_in_text="keep going")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(now=1000.0), FakeRng(0))
+
+    loop.on_glance(image="screenshot")
+
+    assert transport.sent == [{"type": "speak", "outcome": "advice", "text": "try this"}]
+    assert provider.check_in_calls == 0
+
+
+def test_on_check_in_request_sends_an_ambient_check_in_message():
+    provider = FakeProvider("silence", check_in_outcome="acknowledgement", check_in_text="still with you")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(now=1000.0), FakeRng(0))
+
+    loop.on_check_in_request(image="screenshot")
+
+    assert transport.sent == [{"type": "ambient_check_in", "text": "still with you"}]
+    assert provider.check_in_calls == 1
+
+
+def test_on_check_in_request_is_never_blocked_by_an_active_cooldown():
+    provider = FakeProvider("advice", check_in_outcome="acknowledgement", check_in_text="still with you")
+    transport = FakeTransport()
+    clock = FakeClock(now=1000.0)
+    loop = JudgeLoop(provider, transport, clock, FakeRng(0), cooldown_duration_seconds=600.0)
+
+    loop.on_glance(image="screenshot")  # advice -> enters cooldown
+    assert loop.in_cooldown() is True
+
+    loop.on_check_in_request(image="screenshot")
+
+    assert provider.check_in_calls == 1
+    assert transport.sent[-1] == {"type": "ambient_check_in", "text": "still with you"}
+
+
+def test_on_check_in_request_clears_any_pre_existing_cooldown():
+    provider = FakeProvider("acknowledgement", check_in_outcome="acknowledgement", check_in_text="still with you")
+    transport = FakeTransport()
+    clock = FakeClock(now=1000.0)
+    loop = JudgeLoop(provider, transport, clock, FakeRng(0), cooldown_duration_seconds=600.0)
+    loop._cooldown_started_at = 1000.0  # simulate a Cooldown already in progress
+
+    loop.on_check_in_request(image="screenshot")
+
+    assert loop.in_cooldown() is False
+
+
+def test_on_check_in_request_is_not_throttled_by_the_automatic_fillers_spacing():
+    provider = FakeProvider("silence", check_in_outcome="acknowledgement", check_in_text="still with you")
+    transport = FakeTransport()
+    clock = FakeClock(now=1000.0)
+    loop = JudgeLoop(provider, transport, clock, FakeRng(0), ambient_filler_min_spacing_seconds=180.0)
+
+    loop.on_glance(image="screenshot")  # shows an automatic filler at t=1000
+    loop.on_check_in_request(image="screenshot")  # immediately after -- must not be throttled
+
+    assert provider.check_in_calls == 2
+    assert transport.sent == [
+        {"type": "ambient_check_in", "text": "still with you"},
+        {"type": "ambient_check_in", "text": "still with you"},
+    ]
+
+
+def test_on_check_in_request_does_not_start_a_cooldown_or_affect_the_tally():
+    provider = FakeProvider("silence", check_in_outcome="acknowledgement", check_in_text="still with you")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(now=1000.0), FakeRng(0))
+
+    loop.on_check_in_request(image="screenshot")
+
+    assert loop.in_cooldown() is False
+    loop.on_voice_query(image="screenshot", transcript="hi")  # tally should still read (0, 0)
+    assert provider.respond_call_args[0][2:] == (0, 0)
+
+
+def test_on_check_in_request_with_a_provider_error_fails_safely_into_nothing_shown():
+    provider = FakeProvider("silence", check_in_outcome="silence")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(now=1000.0), FakeRng(0))
+
+    loop.on_check_in_request(image="screenshot")
+
+    assert transport.sent == []

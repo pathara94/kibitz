@@ -138,6 +138,17 @@ def handle_one_message(conn: NDJSONConnection, judge_loop) -> None:
             "received settings_update: cooldown_duration_seconds=%s",
             cooldown_duration_seconds,
         )
+    elif message_type == "check_in_request":
+        # Ticket #19: an on-demand check-in (double-tap/long-press Fn with
+        # no speech captured). Reuses `decode_glance_image` as-is, same as
+        # `voice_query` above -- generic on the `image_base64` field.
+        try:
+            image_bytes = decode_glance_image(message)
+        except MalformedGlance as exc:
+            logger.warning("dropped malformed check_in_request message: %s", exc)
+            return
+        logger.info("received check_in_request: image_bytes=%d", len(image_bytes))
+        judge_loop.on_check_in_request(image_bytes)
     elif message_type == "voice_query":
         # Ticket #26: a deliberate voice reply (double-tap/long-press Fn)
         # that expects a real response. Reuses `decode_glance_image` as-is

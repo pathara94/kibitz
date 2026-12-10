@@ -9,9 +9,15 @@ import KibitzIPC
 /// real `Speaker`, only for `advice`/`question` (ticket #26: `acknowledgement`
 /// -- including a glance-triggered one, and the fixed provider-error
 /// fallback text `JudgeLoop.on_voice_query` sends under that same outcome --
-/// renders text-only, never spoken). Any other message type is ignored,
-/// per ticket #8's scope (a future type, e.g. `provider_status`, may get
-/// its own handling later).
+/// renders text-only, never spoken). On an `ambient_check_in` message
+/// (ticket #19), updates the panel's dimmer filler tier instead -- never
+/// `Speaker`, and never `ChatBubbleState` either, since it's not a real
+/// judged outcome (Cooldown-suppression for this one is entirely Brain-
+/// side already: the automatic path only ever sends it when Cooldown
+/// isn't active, and the on-demand path deliberately ignores Cooldown
+/// the same way a deliberate reply does). Any other message type is
+/// ignored, per ticket #8's scope (a future type, e.g. `provider_status`,
+/// may get its own handling later).
 final class ReplyListener {
     private let connection: NDJSONConnection
     private let chatState: ChatBubbleState
@@ -46,18 +52,27 @@ final class ReplyListener {
             // `speak` message; a `nil` result means "ignored, nothing to
             // show" (not a `speak` message, or a malformed one) -- there's
             // no need to call `ChatBubbleContent.decide` separately here.
-            guard let decided = chatState.apply(message) else {
+            if let decided = chatState.apply(message) {
+                let panel = self.panel
+                let speaker = self.speaker
+                Task { @MainActor in
+                    panel.show(decided)
+                    // Ticket #26: only a real substantive outcome is spoken --
+                    // `acknowledgement` (ambient or reply-sourced, including
+                    // the fixed error-fallback text) is shown but never voiced.
+                    if decided.outcome == "advice" || decided.outcome == "question" {
+                        speaker.speak(decided)
+                    }
+                }
                 continue
             }
-            let panel = self.panel
-            let speaker = self.speaker
-            Task { @MainActor in
-                panel.show(decided)
-                // Ticket #26: only a real substantive outcome is spoken --
-                // `acknowledgement` (ambient or reply-sourced, including
-                // the fixed error-fallback text) is shown but never voiced.
-                if decided.outcome == "advice" || decided.outcome == "question" {
-                    speaker.speak(decided)
+            // Ticket #19: not a `speak` message -- check for the separate
+            // `ambient_check_in` type. `chatState` is deliberately not
+            // involved at all here (see this type's doc comment above).
+            if let ambientMessage = AmbientCheckInContent.decide(from: message) {
+                let panel = self.panel
+                Task { @MainActor in
+                    panel.showAmbientCheckIn(ambientMessage)
                 }
             }
         }

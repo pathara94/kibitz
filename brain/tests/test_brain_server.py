@@ -24,6 +24,7 @@ class FakeProvider:
         self._result = JudgeResult(outcome, text)
         self.judge_calls = 0
         self.respond_calls = 0
+        self.check_in_calls = 0
 
     def judge(self, image, advice_count=0, question_count=0):
         self.judge_calls += 1
@@ -31,6 +32,10 @@ class FakeProvider:
 
     def respond(self, image, transcript, advice_count=0, question_count=0):
         self.respond_calls += 1
+        return self._result
+
+    def check_in(self, image):
+        self.check_in_calls += 1
         return self._result
 
 
@@ -230,6 +235,36 @@ def test_a_voice_query_flows_through_a_real_judge_loop_and_speaks_the_response()
     thread.join(timeout=2)
     assert reply == {"type": "speak", "outcome": "advice", "text": "try a two-pointer approach"}
     assert provider.respond_calls == 1
+
+
+def test_a_check_in_request_flows_through_a_real_judge_loop_and_shows_the_filler():
+    """Ticket #19: a `check_in_request` message really is handed to
+    `JudgeLoop.on_check_in_request` (not `on_glance`/`on_voice_query`), and
+    comes back as an `ambient_check_in` message, not `speak`.
+    """
+    path = _socket_path()
+    server = BrainServer(path)
+    provider = FakeProvider("acknowledgement", "still with you")
+
+    def serve_one():
+        conn = server.accept()
+        judge_loop = JudgeLoop(provider, conn, FakeClock(now=1000.0), random.Random())
+        handle_one_message(conn, judge_loop)
+
+    thread = threading.Thread(target=serve_one)
+    thread.start()
+
+    client_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client_sock.connect(path)
+    client = NDJSONConnection(client_sock)
+    client.send(
+        {"type": "check_in_request", "image_base64": base64.b64encode(b"\xde\xad\xbe\xef").decode()}
+    )
+    reply = client.receive()
+
+    thread.join(timeout=2)
+    assert reply == {"type": "ambient_check_in", "text": "still with you"}
+    assert provider.check_in_calls == 1
 
 
 def test_cooldown_persists_across_multiple_glances_on_one_connection():

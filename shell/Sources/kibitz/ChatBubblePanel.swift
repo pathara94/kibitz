@@ -14,7 +14,13 @@ private final class ChatBubbleView: NSView {
     /// color the label previously sat directly on top of, so readability
     /// against it is unchanged; it's now painted onto the bubble's own
     /// bezier path rather than the panel's rectangular background.
-    var fillColor: NSColor = NSColor.windowBackgroundColor.withAlphaComponent(0.95)
+    /// Ticket #19: now mutated at runtime too (between a real comment's
+    /// normal fill and the ambient-filler tier's dimmer one), so changing
+    /// it must trigger a redraw -- `draw(_:)` isn't re-run automatically
+    /// just because a property changed.
+    var fillColor: NSColor = NSColor.windowBackgroundColor.withAlphaComponent(0.95) {
+        didSet { needsDisplay = true }
+    }
 
     /// Which corner the tail points toward. See
     /// `ChatBubbleTailCorner`'s doc comment (KibitzChat) for why this is
@@ -56,6 +62,18 @@ final class ChatBubblePanel {
     private let panel: NSPanel
     private let label: NSTextField
     private let bubbleView: ChatBubbleView
+
+    /// The bubble's normal fill (a real judged comment, or ticket #26's
+    /// text-only acknowledgement/error-fallback tier -- both go through
+    /// `show`, so both look the same as each other, just as before #19).
+    private static let normalFillColor = NSColor.windowBackgroundColor.withAlphaComponent(0.95)
+
+    /// Ticket #19: the ambient-filler tier's dimmer fill/text, so it reads
+    /// as visibly lighter-weight than a real comment or a reply
+    /// acknowledgement, without needing a second window/panel -- there's
+    /// still only ever one bubble, replaced in place either way.
+    private static let ambientFillColor = NSColor.windowBackgroundColor.withAlphaComponent(0.5)
+    private static let ambientTextAlpha: CGFloat = 0.6
 
     init() {
         let size = NSSize(width: 320, height: 90)
@@ -104,8 +122,25 @@ final class ChatBubblePanel {
         }
     }
 
-    /// Shows `message`'s text, replacing whatever was shown before.
+    /// Shows `message`'s text, replacing whatever was shown before --
+    /// always at full, normal weight, even if an ambient filler (below)
+    /// was showing a moment ago.
     func show(_ message: ChatBubbleMessage) {
+        bubbleView.fillColor = Self.normalFillColor
+        label.alphaValue = 1.0
+        label.stringValue = message.text
+        panel.orderFrontRegardless()
+    }
+
+    /// Shows `message`'s filler text with a visibly dimmer treatment
+    /// (ticket #19) -- distinct from both a real judged comment and
+    /// ticket #26's text-only acknowledgement tier (both rendered via
+    /// `show`), so a glance at the bubble tells you which tier you're
+    /// looking at without reading the words. Replaces whatever was shown
+    /// before, same single-slot semantics as `show`.
+    func showAmbientCheckIn(_ message: AmbientCheckInMessage) {
+        bubbleView.fillColor = Self.ambientFillColor
+        label.alphaValue = Self.ambientTextAlpha
         label.stringValue = message.text
         panel.orderFrontRegardless()
     }

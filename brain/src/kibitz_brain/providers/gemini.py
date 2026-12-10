@@ -126,6 +126,33 @@ def _tally_hint(advice_count: int, question_count: int) -> str:
     )
 
 
+# Ticket #19: the ambient-filler counterpart to JUDGE_PROMPT_TEMPLATE/
+# RESPOND_PROMPT_TEMPLATE, used by `check_in()` for both the automatic,
+# throttled ambient filler (when a glance would otherwise be true silence)
+# and the on-demand double-tap/long-press-Fn-with-no-speech trigger. Unlike
+# the other two prompts, there's no tally hint (this never returns ADVICE/
+# QUESTION by design -- it's filler, not a real judged comment, so it
+# can't unbalance the tally) and no per-call formatting at all, so it's a
+# plain string constant, not a `.format()` template. Static/trigger-agnostic
+# wording on purpose: the same prompt serves a passive ambient moment and a
+# deliberate button press equally well, since both just want a brief,
+# varied, encouraging phrase back.
+CHECK_IN_PROMPT = """You are kibitz, a screen-watching AI mentor. You are shown one \
+screenshot of the user's currently focused, allowlisted app or site. This is a quick \
+ambient check-in, not a judged comment on anything specific - just a brief, varied, \
+encouraging phrase to let the user know you're there and paying attention, loosely \
+informed by what's visible on screen if anything stands out, or purely generic \
+encouragement otherwise.
+
+Respond with exactly one raw JSON object and nothing else - no markdown, no explanation \
+outside the JSON - matching this shape:
+
+{"outcome": "ACKNOWLEDGEMENT", "text": "<string>"}
+
+"text" must be a short, varied, encouraging phrase (e.g. "Keep going", "Looking good so \
+far", "Still with you") - never an empty string, and never more than one spoken thought."""
+
+
 class MissingAPIKeyError(RuntimeError):
     """Raised at construction time when GEMINI_API_KEY is not set.
 
@@ -251,6 +278,18 @@ class GeminiFlashProvider:
             transcript=transcript, tally_hint=_tally_hint(advice_count, question_count)
         )
         return self._call_gemini(prompt, image, log_prefix="respond")
+
+    def check_in(self, image: bytes) -> JudgeResult:
+        """A brief ambient check-in via Gemini Flash (ticket #19): used for
+        both the automatic, throttled filler (`JudgeLoop.
+        _maybe_send_ambient_filler`) and the on-demand double-tap/long-press-
+        Fn-with-no-speech trigger (`JudgeLoop.on_check_in_request`). No
+        `advice_count`/`question_count` -- `CHECK_IN_PROMPT` only ever asks
+        for `ACKNOWLEDGEMENT`, so there's nothing here that could unbalance
+        that tally. Shares `judge()`/`respond()`'s exact fail-safe behavior
+        on any provider error.
+        """
+        return self._call_gemini(CHECK_IN_PROMPT, image, log_prefix="check_in")
 
     def _call_gemini(self, prompt_text: str, image: bytes, log_prefix: str) -> JudgeResult:
         """Shared HTTP-call/parse plumbing behind both `judge()` and
