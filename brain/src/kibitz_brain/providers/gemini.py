@@ -42,14 +42,19 @@ from kibitz_brain.orchestrator import SILENCE, JudgeResult
 
 logger = logging.getLogger(__name__)
 
-# NOTE: Gemini model ids/aliases are retired by Google on their own schedule
-# (e.g. gemini-1.5-flash's "-002" target was retired 2025-09-24; as of
-# 2026-12-09, gemini-2.5-flash itself returns HTTP 404 "no longer available
-# to new users", with the live API's own error response naming
-# gemini-3.5-flash-lite as its replacement). If this ever 404s again, check
-# https://ai.google.dev/gemini-api/docs/models for the current Flash
-# free-tier model id and update GEMINI_MODEL below.
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+# NOTE: GEMINI_MODEL is Google's documented stable "-latest" alias (see
+# docs/research/gemini-api.md and the Sep 2025 Google Developers Blog post
+# introducing gemini-flash-lite-latest), not a dated model id. Google itself
+# hot-swaps what this alias points at as the Flash-Lite lineage advances,
+# with a 2-week email notice before any change -- no human needs to notice a
+# dated id has retired and manually update this constant (contrast with the
+# prior dated id, gemini-3.5-flash-lite, which could silently 404 the way
+# gemini-2.5-flash did with zero advance warning). Per Google's own docs,
+# rate limits/cost/features "may fluctuate between releases" behind this
+# alias with no code-visible signal -- accepted tradeoff, since judge()'s
+# fail-safe design degrades anything unparseable/unrecognized to
+# JudgeResult("silence", ""), never raising.
+GEMINI_MODEL = "gemini-flash-lite-latest"
 GEMINI_API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 
 # See the module docstring above for the full prompt/response contract.
