@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+#
+# Single-command launcher for kibitz: starts the Brain (the Python
+# orchestration process) in the background and the Shell (the macOS app)
+# in the foreground, then tears the Brain down whenever the Shell exits
+# -- on its own, or because the user hit Ctrl-C. See GitHub issue #20.
+#
+# Usage: bin/kibitz
+# Requires: GEMINI_API_KEY exported in the environment.
+
+set -u
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BRAIN_DIR="$REPO_ROOT/brain"
+SHELL_DIR="$REPO_ROOT/shell"
+BRAIN_PYTHON="$BRAIN_DIR/.venv/bin/python"
+SHELL_BIN="$SHELL_DIR/.build/debug/kibitz"
+
+if [[ -z "${GEMINI_API_KEY:-}" ]]; then
+    echo "kibitz: GEMINI_API_KEY is not set." >&2
+    echo "Export it before running this script, e.g.:" >&2
+    echo "  export GEMINI_API_KEY=your-key-here" >&2
+    echo "  bin/kibitz" >&2
+    exit 1
+fi
+
+if [[ ! -x "$BRAIN_PYTHON" ]]; then
+    echo "kibitz: Brain virtualenv not found at $BRAIN_PYTHON" >&2
+    echo "Set it up first, e.g.:" >&2
+    echo "  cd brain && python3 -m venv .venv && .venv/bin/pip install -e ." >&2
+    exit 1
+fi
+
+BRAIN_PID=""
+SHELL_PID=""
+CLEANED_UP=0
+
+cleanup() {
+    if [[ "$CLEANED_UP" -eq 1 ]]; then
+        return
+    fi
+    CLEANED_UP=1
+    if [[ -n "$SHELL_PID" ]] && kill -0 "$SHELL_PID" 2>/dev/null; then
+        kill "$SHELL_PID" 2>/dev/null
+        wait "$SHELL_PID" 2>/dev/null
+    fi
+    if [[ -n "$BRAIN_PID" ]] && kill -0 "$BRAIN_PID" 2>/dev/null; then
+        echo "kibitz: stopping Brain (pid $BRAIN_PID)..." >&2
+        kill "$BRAIN_PID" 2>/dev/null
+        wait "$BRAIN_PID" 2>/dev/null
+    fi
+}
+
+on_signal() {
+    trap - EXIT INT TERM
+    cleanup
+    exit 130
+}
+
+trap cleanup EXIT
+trap on_signal INT TERM
+
+echo "kibitz: starting Brain..." >&2
+( cd "$BRAIN_DIR" && exec "$BRAIN_PYTHON" -m kibitz_brain.main ) &
+BRAIN_PID=$!
+
+echo "kibitz: building Shell..." >&2
+if ! ( cd "$SHELL_DIR" && swift build --product kibitz ); then
+    echo "kibitz: Shell build failed." >&2
+    exit 1
+fi
+
+if ! kill -0 "$BRAIN_PID" 2>/dev/null; then
+    echo "kibitz: Brain exited unexpectedly during startup; see output above." >&2
+    exit 1
+fi
+
+echo "kibitz: starting Shell..." >&2
+# Run in the background and `wait` on it (rather than exec-ing it directly
+# in the foreground) so a signal delivered only to this script's own pid
+# -- not the whole process group, e.g. from a supervisor that tracks just
+# this wrapper -- interrupts `wait` immediately and runs the trap right
+# away, instead of bash deferring the trap until the Shell exits on its
+# own. The Shell still owns the terminal/WindowServer exactly as before.
+"$SHELL_BIN" &
+SHELL_PID=$!
+wait "$SHELL_PID"
+SHELL_EXIT=$?
+
+exit "$SHELL_EXIT"
