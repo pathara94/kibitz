@@ -22,14 +22,21 @@ private final class ChatBubbleView: NSView {
         didSet { needsDisplay = true }
     }
 
-    /// Which corner the tail points toward. See
-    /// `ChatBubbleTailCorner`'s doc comment (KibitzChat) for why this is
-    /// `.bottomRight` -- the floating icon's current fixed corner --
-    /// rather than something that tracks the icon live.
-    var tailCorner: ChatBubbleTailCorner = .bottomRight
+    /// Which edge/corner the tail points toward -- ticket #21 sets both
+    /// of these afresh before every `show`/`showAmbientCheckIn`/
+    /// `showLiveTranscript` call, from `ChatBubbleAnchoring.anchor`'s
+    /// decision based on the floating icon's *current* (draggable, #14)
+    /// frame, rather than the fixed `.bottom`/`.bottomRight` ticket #15
+    /// originally hardcoded here.
+    var tailEdge: ChatBubbleTailEdge = .bottom {
+        didSet { needsDisplay = true }
+    }
+    var tailCorner: ChatBubbleTailCorner = .bottomRight {
+        didSet { needsDisplay = true }
+    }
 
     override func draw(_ dirtyRect: NSRect) {
-        let shape = ChatBubbleGeometry.shape(for: bounds.size, tailCorner: tailCorner)
+        let shape = ChatBubbleGeometry.shape(for: bounds.size, tailEdge: tailEdge, tailCorner: tailCorner)
 
         let path = NSBezierPath(roundedRect: shape.bodyRect, xRadius: shape.cornerRadius, yRadius: shape.cornerRadius)
 
@@ -62,6 +69,14 @@ final class ChatBubblePanel {
     private let panel: NSPanel
     private let label: NSTextField
     private let bubbleView: ChatBubbleView
+    private let size: NSSize
+    private let padding: CGFloat = 12
+
+    /// Ticket #21: the floating icon's current frame, read live (not
+    /// cached) every time this bubble is about to be shown -- the icon
+    /// is draggable (#14), so a position captured once at construction
+    /// would go stale the moment the user drags it.
+    private let iconFrameProvider: () -> CGRect
 
     /// The bubble's normal fill (a real judged comment, or ticket #26's
     /// text-only acknowledgement/error-fallback tier -- both go through
@@ -83,8 +98,14 @@ final class ChatBubblePanel {
     /// words rather than yours.
     private static let liveTranscriptFont = NSFontManager.shared.convert(normalFont, toHaveTrait: .italicFontMask)
 
-    init() {
+    /// `iconFrameProvider` (ticket #21) supplies the floating icon's
+    /// live frame, re-read before every show call -- see
+    /// `AppDelegate.setUpGlanceLoop`, which passes a closure reading
+    /// `floatingIcon.currentFrame`.
+    init(iconFrameProvider: @escaping () -> CGRect) {
+        self.iconFrameProvider = iconFrameProvider
         let size = NSSize(width: 320, height: 90)
+        self.size = size
         panel = NSPanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -108,32 +129,55 @@ final class ChatBubblePanel {
         bubbleView = ChatBubbleView(frame: NSRect(origin: .zero, size: size))
         panel.contentView = bubbleView
 
-        // The label is laid out against the bubble's *body* rect (not
-        // the full panel size), so its padding stays correct regardless
-        // of how much of the bottom edge the tail consumes -- it never
-        // overlaps the tail.
-        let shape = ChatBubbleGeometry.shape(for: size, tailCorner: bubbleView.tailCorner)
-        let padding: CGFloat = 12
         label = NSTextField(wrappingLabelWithString: "")
-        label.frame = shape.bodyRect.insetBy(dx: padding, dy: padding)
         label.isEditable = false
         label.isBordered = false
         label.drawsBackground = false
         label.font = NSFont.systemFont(ofSize: 14)
         bubbleView.addSubview(label)
+        // No initial frame/position here (ticket #21 removed the old
+        // fixed-top-right-corner placement) -- `reposition()` sets both
+        // the label's frame and the panel's origin from the icon's live
+        // position before every `show`/`showAmbientCheckIn`/
+        // `showLiveTranscript` call, so nothing is ever actually visible
+        // on screen with a stale/default position.
+    }
 
-        // Top-right corner: `FloatingIconController`'s icon claims the
-        // bottom-right corner, so the two floating windows never overlap.
-        if let screenFrame = NSScreen.main?.visibleFrame {
-            let origin = NSPoint(x: screenFrame.maxX - size.width - 24, y: screenFrame.maxY - size.height - 24)
-            panel.setFrameOrigin(origin)
-        }
+    /// Re-anchors the bubble to the floating icon's *current* frame
+    /// (ticket #21) -- called at the start of every show method, so the
+    /// bubble always reflects where the icon is *right now*, including
+    /// after a drag (#14) that happened since the last message.
+    private func reposition() {
+        let iconFrame = iconFrameProvider()
+        // Code-review finding: `NSScreen.main` is whichever screen is
+        // currently receiving keyboard events, not necessarily the one
+        // the (draggable, #14) icon actually sits on -- on a multi-
+        // monitor setup those can differ, which would clamp/anchor the
+        // bubble against the wrong screen's bounds. Find the screen the
+        // icon's frame actually intersects instead, same pattern already
+        // used for this exact problem in `KibitzGlance/WindowCapture.swift`.
+        let screenFrame = (NSScreen.screens.first { $0.frame.intersects(iconFrame) } ?? NSScreen.main)?.visibleFrame ?? .zero
+        let anchor = ChatBubbleAnchoring.anchor(
+            iconFrame: iconFrame, bubbleSize: size, screenFrame: screenFrame
+        )
+        panel.setFrameOrigin(anchor.origin)
+        bubbleView.tailEdge = anchor.tailEdge
+        bubbleView.tailCorner = anchor.tailCorner
+
+        // The label is laid out against the bubble's *body* rect (not
+        // the full panel size), so its padding stays correct regardless
+        // of how much of which edge the tail consumes, and regardless of
+        // whether the tail is on the top or bottom this time -- it never
+        // overlaps the tail.
+        let shape = ChatBubbleGeometry.shape(for: size, tailEdge: anchor.tailEdge, tailCorner: anchor.tailCorner)
+        label.frame = shape.bodyRect.insetBy(dx: padding, dy: padding)
     }
 
     /// Shows `message`'s text, replacing whatever was shown before --
     /// always at full, normal weight, even if an ambient filler (below)
     /// was showing a moment ago.
     func show(_ message: ChatBubbleMessage) {
+        reposition()
         bubbleView.fillColor = Self.normalFillColor
         label.alphaValue = 1.0
         label.font = Self.normalFont
@@ -148,6 +192,7 @@ final class ChatBubblePanel {
     /// looking at without reading the words. Replaces whatever was shown
     /// before, same single-slot semantics as `show`.
     func showAmbientCheckIn(_ message: AmbientCheckInMessage) {
+        reposition()
         bubbleView.fillColor = Self.ambientFillColor
         label.alphaValue = Self.ambientTextAlpha
         label.font = Self.normalFont
@@ -163,6 +208,7 @@ final class ChatBubblePanel {
     /// real comment, ambient filler, or transcript update naturally
     /// replaces this in turn.
     func showLiveTranscript(_ transcript: String) {
+        reposition()
         bubbleView.fillColor = Self.normalFillColor
         label.alphaValue = 1.0
         label.font = Self.liveTranscriptFont

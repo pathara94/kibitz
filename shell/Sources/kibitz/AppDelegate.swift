@@ -87,7 +87,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setUpGlanceLoop(connection: NDJSONConnection, allowlist: [AllowlistEntry], sharedSettings: SharedSettings) {
         let chatState = ChatBubbleState()
-        let panel = ChatBubblePanel()
+        // Ticket #21: `floatingIcon` is already set by `setUpFloatingIcon`,
+        // which always runs first (see `applicationDidFinishLaunching`) --
+        // read live on each show, not captured once here, since the icon
+        // is draggable (#14) and can move after this closure is created.
+        let panel = ChatBubblePanel(iconFrameProvider: { [weak self] in self?.floatingIcon?.currentFrame ?? .zero })
         chatBubblePanel = panel
         let speaker = Speaker(speakingActivity: speakingActivity)
         self.speaker = speaker

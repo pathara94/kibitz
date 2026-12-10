@@ -117,6 +117,15 @@ final class FloatingIconController {
         startIconAnimation()
     }
 
+    /// The icon's current on-screen frame (ticket #21) -- read live, not
+    /// cached, since the icon is draggable (#14) and can move at any
+    /// time; `~/.kibitz/icon-position.json` is only written on drag-end,
+    /// so it's not a reliable live source the way reading the real panel
+    /// directly is (per this ticket's own notes).
+    var currentFrame: CGRect {
+        panel.frame
+    }
+
     /// Ticks the fox's animation state at ~30fps and re-renders the
     /// button's image. A separate, faster timer from the focus-polling
     /// one in `startPolling`, since the idle loop (blink/wag/bob) must
