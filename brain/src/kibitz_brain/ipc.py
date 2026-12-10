@@ -138,6 +138,27 @@ def handle_one_message(conn: NDJSONConnection, judge_loop) -> None:
             "received settings_update: cooldown_duration_seconds=%s",
             cooldown_duration_seconds,
         )
+    elif message_type == "voice_query":
+        # Ticket #26: a deliberate voice reply (double-tap/long-press Fn)
+        # that expects a real response. Reuses `decode_glance_image` as-is
+        # -- despite its name, it's generic on the `image_base64` field,
+        # not specific to `glance` messages -- so one bad message here
+        # can't take down the whole Brain process either.
+        try:
+            image_bytes = decode_glance_image(message)
+        except MalformedGlance as exc:
+            logger.warning("dropped malformed voice_query message: %s", exc)
+            return
+        transcript = message.get("transcript", "")
+        # Never logs the transcript text itself -- same privacy precedent
+        # as `user_reply` below (STT stays on-device; this log must not
+        # become a second, durable copy of what the user said).
+        logger.info(
+            "received voice_query: transcript_length=%d image_bytes=%d",
+            len(transcript),
+            len(image_bytes),
+        )
+        judge_loop.on_voice_query(image_bytes, transcript)
     elif message_type == "user_reply":
         was_in_cooldown = judge_loop.in_cooldown()
         # Clears Cooldown immediately (per kibitz-v0-spec.md's Cadence

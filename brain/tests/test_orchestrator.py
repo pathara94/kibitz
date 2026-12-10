@@ -1,13 +1,22 @@
-from kibitz_brain.orchestrator import JudgeLoop, JudgeResult
+from kibitz_brain.orchestrator import ACKNOWLEDGEMENT, VOICE_QUERY_ERROR_FALLBACK_TEXT, JudgeLoop, JudgeResult
 
 
 class FakeProvider:
     def __init__(self, outcome, text=""):
         self._result = JudgeResult(outcome, text)
         self.judge_calls = 0
+        self.judge_call_tallies = []
+        self.respond_calls = 0
+        self.respond_call_args = []
 
-    def judge(self, image):
+    def judge(self, image, advice_count=0, question_count=0):
         self.judge_calls += 1
+        self.judge_call_tallies.append((advice_count, question_count))
+        return self._result
+
+    def respond(self, image, transcript, advice_count=0, question_count=0):
+        self.respond_calls += 1
+        self.respond_call_args.append((image, transcript, advice_count, question_count))
         return self._result
 
 
@@ -201,3 +210,126 @@ def test_a_reply_clears_cooldown_immediately_regardless_of_time_remaining():
     loop.on_glance(image="screenshot")
 
     assert provider.judge_calls == 2
+
+
+# --- Ticket #26: on_voice_query ---
+
+
+def test_on_voice_query_sends_the_providers_outcome_and_text():
+    provider = FakeProvider("advice", "try a hash map here")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(), FakeRng(0))
+
+    loop.on_voice_query(image="screenshot", transcript="what should I do here?")
+
+    assert transport.sent == [{"type": "speak", "outcome": "advice", "text": "try a hash map here"}]
+    assert provider.respond_calls == 1
+    assert provider.respond_call_args[0][:2] == ("screenshot", "what should I do here?")
+
+
+def test_on_voice_query_is_never_blocked_by_an_active_cooldown():
+    provider = FakeProvider("advice", "take a short break")
+    transport = FakeTransport()
+    clock = FakeClock(now=1000.0)
+    loop = JudgeLoop(provider, transport, clock, FakeRng(0), cooldown_duration_seconds=600.0)
+
+    loop.on_glance(image="screenshot")  # advice -> enters cooldown until 1600.0
+    assert loop.in_cooldown() is True
+
+    loop.on_voice_query(image="screenshot", transcript="hello?")
+
+    assert provider.respond_calls == 1
+    assert transport.sent[-1] == {"type": "speak", "outcome": "advice", "text": "take a short break"}
+
+
+def test_on_voice_query_clears_any_pre_existing_cooldown():
+    provider = FakeProvider("acknowledgement", "you've got this")
+    transport = FakeTransport()
+    clock = FakeClock(now=1000.0)
+    loop = JudgeLoop(provider, transport, clock, FakeRng(0), cooldown_duration_seconds=600.0)
+    loop._cooldown_started_at = 1000.0  # simulate a Cooldown already in progress
+
+    loop.on_voice_query(image="screenshot", transcript="hello?")
+
+    assert loop.in_cooldown() is False
+
+
+def test_on_voice_query_with_advice_starts_a_fresh_cooldown():
+    provider = FakeProvider("advice", "try memoizing this")
+    transport = FakeTransport()
+    clock = FakeClock(now=1000.0)
+    loop = JudgeLoop(provider, transport, clock, FakeRng(0), cooldown_duration_seconds=600.0)
+
+    loop.on_voice_query(image="screenshot", transcript="what should I do?")
+
+    assert loop.in_cooldown() is True
+
+
+def test_on_voice_query_with_question_starts_a_fresh_cooldown():
+    provider = FakeProvider("question", "what's the time complexity?")
+    transport = FakeTransport()
+    clock = FakeClock(now=1000.0)
+    loop = JudgeLoop(provider, transport, clock, FakeRng(0), cooldown_duration_seconds=600.0)
+
+    loop.on_voice_query(image="screenshot", transcript="is this right?")
+
+    assert loop.in_cooldown() is True
+
+
+def test_on_voice_query_with_acknowledgement_does_not_start_a_cooldown():
+    provider = FakeProvider("acknowledgement", "looking good so far")
+    transport = FakeTransport()
+    clock = FakeClock(now=1000.0)
+    loop = JudgeLoop(provider, transport, clock, FakeRng(0), cooldown_duration_seconds=600.0)
+
+    loop.on_voice_query(image="screenshot", transcript="how am I doing?")
+
+    assert loop.in_cooldown() is False
+
+
+def test_on_voice_query_with_a_silence_result_sends_the_fixed_fallback_text_instead():
+    # respond()'s prompt never legitimately returns SILENCE on success --
+    # seeing it here means the underlying provider call itself failed.
+    provider = FakeProvider("silence", "")
+    transport = FakeTransport()
+    clock = FakeClock(now=1000.0)
+    loop = JudgeLoop(provider, transport, clock, FakeRng(0), cooldown_duration_seconds=600.0)
+
+    loop.on_voice_query(image="screenshot", transcript="hello?")
+
+    assert transport.sent == [{"type": "speak", "outcome": ACKNOWLEDGEMENT, "text": VOICE_QUERY_ERROR_FALLBACK_TEXT}]
+    assert loop.in_cooldown() is False  # a failure is not a real exchange either
+
+
+def test_on_voice_query_passes_the_current_tally_to_the_provider():
+    provider = FakeProvider("advice", "try that")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(), FakeRng(0))
+
+    loop.on_voice_query(image="screenshot", transcript="first question")  # advice -> tally becomes (1, 0)
+    loop.on_voice_query(image="screenshot", transcript="second question")
+
+    assert provider.respond_call_args[0][2:] == (0, 0)
+    assert provider.respond_call_args[1][2:] == (1, 0)
+
+
+def test_advice_and_question_outcomes_from_either_path_share_one_tally():
+    provider = FakeProvider("question", "what approach?")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(), FakeRng(0))
+
+    loop.on_glance(image="screenshot")  # question -> tally becomes (0, 1)
+    loop.on_voice_query(image="screenshot", transcript="hi")
+
+    assert provider.respond_call_args[0][2:] == (0, 1)
+
+
+def test_acknowledgement_and_silence_outcomes_do_not_affect_the_tally():
+    provider = FakeProvider("acknowledgement", "nice")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(), FakeRng(0))
+
+    loop.on_glance(image="screenshot")
+    loop.on_voice_query(image="screenshot", transcript="hi")
+
+    assert provider.respond_call_args[0][2:] == (0, 0)

@@ -58,14 +58,14 @@ GEMINI_MODEL = "gemini-flash-lite-latest"
 GEMINI_API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 
 # See the module docstring above for the full prompt/response contract.
-JUDGE_PROMPT = """You are kibitz, a screen-watching AI mentor. You are shown one \
+JUDGE_PROMPT_TEMPLATE = """You are kibitz, a screen-watching AI mentor. You are shown one \
 screenshot of the user's currently focused, allowlisted app or site (a "glance"). \
 Decide whether this moment is worth a single, brief spoken comment.
 
 Respond with exactly one raw JSON object and nothing else - no markdown, no \
 explanation outside the JSON - matching this shape:
 
-{"outcome": "SILENCE" | "ACKNOWLEDGEMENT" | "ADVICE" | "QUESTION", "text": "<string>"}
+{{"outcome": "SILENCE" | "ACKNOWLEDGEMENT" | "ADVICE" | "QUESTION", "text": "<string>"}}
 
 - SILENCE: nothing worth commenting on right now (the expected majority case). \
 "text" should be an empty string.
@@ -73,7 +73,57 @@ explanation outside the JSON - matching this shape:
 - ADVICE: a single piece of unprompted advice or a solution.
 - QUESTION: exactly one short Socratic question to prompt the user's thinking.
 
-Pick exactly one outcome. Never include more than one spoken thought in "text"."""
+Pick exactly one outcome. Never include more than one spoken thought in "text".{tally_hint}"""
+
+# Ticket #26: the deliberate-reply counterpart to JUDGE_PROMPT_TEMPLATE, used
+# by `respond()` when the user has explicitly spoken to kibitz (double-tap/
+# long-press Fn) and is waiting for an answer -- unlike a glance, where
+# staying quiet is the expected majority outcome, silence here would just
+# reproduce the "I said something and got nothing back" disappointment that
+# motivated this feature. ACKNOWLEDGEMENT is instructed to carry a real,
+# varied phrase (never empty) precisely so it can stand in for "nothing
+# substantive to add" without ever leaving `text` blank -- `JudgeLoop.
+# on_voice_query` relies on a genuine success never coming back as SILENCE
+# (see orchestrator.py's VOICE_QUERY_ERROR_FALLBACK_TEXT doc comment).
+RESPOND_PROMPT_TEMPLATE = """You are kibitz, a screen-watching AI mentor. The user just \
+spoke to you directly while looking at the attached screenshot of their currently \
+focused, allowlisted app or site. What they said (a speech-to-text transcript, so it \
+may contain minor transcription errors):
+
+"{transcript}"
+
+Respond with exactly one raw JSON object and nothing else - no markdown, no \
+explanation outside the JSON - matching this shape:
+
+{{"outcome": "ACKNOWLEDGEMENT" | "ADVICE" | "QUESTION", "text": "<string>"}}
+
+- ACKNOWLEDGEMENT: use this when there isn't anything substantive to add in response \
+to what they said - but "text" must still contain a brief, varied, encouraging phrase \
+(e.g. "Keep going", "You're on the right track") - never an empty string.
+- ADVICE: a direct answer, solution, or concrete suggestion responding to what they said.
+- QUESTION: exactly one short Socratic question in response, if that's more useful \
+than a direct answer right now.
+
+Never respond with SILENCE - the user spoke to you directly and is waiting for some \
+reply, even if it's just a brief acknowledgement. Pick exactly one outcome. Never \
+include more than one spoken thought in "text".{tally_hint}"""
+
+
+def _tally_hint(advice_count: int, question_count: int) -> str:
+    """A short steering-hint block appended to both prompts above (ticket
+    #26), so the model doesn't drift toward defaulting to only one of
+    ADVICE/QUESTION across a session. Empty once the two are equal (fresh
+    connection, or already balanced) -- no hint is injected when there's
+    nothing to correct for.
+    """
+    if advice_count == question_count:
+        return ""
+    leaning = "ADVICE" if advice_count < question_count else "QUESTION"
+    return (
+        f"\n\nSo far this session: {advice_count} ADVICE and {question_count} QUESTION outcomes. "
+        f"If you'd otherwise pick either ADVICE or QUESTION with no strong reason to prefer one, "
+        f"lean toward {leaning} to balance the proportion between them."
+    )
 
 
 class MissingAPIKeyError(RuntimeError):
@@ -173,19 +223,46 @@ class GeminiFlashProvider:
                 "without an API key. Set the GEMINI_API_KEY environment variable."
             )
 
-    def judge(self, image: bytes) -> JudgeResult:
+    def judge(self, image: bytes, advice_count: int = 0, question_count: int = 0) -> JudgeResult:
         """Judge a screenshot via Gemini Flash, returning the `JudgeResult`
         (outcome + spoken text) JudgeLoop expects (ticket #8). Never raises:
         a network error, a non-200 response (including a 429 rate limit), or
         an unparseable body all fail safely into `JudgeResult("silence", "")`
         rather than crashing the Brain process, per ticket #7's acceptance
-        criteria.
+        criteria. `advice_count`/`question_count` (ticket #26) are this
+        connection's running tally, shared with `respond()`, folded into the
+        prompt as a steering hint so neither outcome dominates over a session.
+        """
+        prompt = JUDGE_PROMPT_TEMPLATE.format(tally_hint=_tally_hint(advice_count, question_count))
+        return self._call_gemini(prompt, image, log_prefix="judge")
+
+    def respond(
+        self, image: bytes, transcript: str, advice_count: int = 0, question_count: int = 0
+    ) -> JudgeResult:
+        """Responds to a deliberate voice reply via Gemini Flash (ticket
+        #26): unlike `judge()`, this call carries what the user actually
+        said, and its prompt (`RESPOND_PROMPT_TEMPLATE`) never asks for
+        SILENCE on a real success. Shares `judge()`'s exact fail-safe
+        behavior on any provider error -- `JudgeLoop.on_voice_query` is what
+        interprets a `SILENCE` result here as "the call itself failed," not
+        "nothing to say" (see orchestrator.py).
+        """
+        prompt = RESPOND_PROMPT_TEMPLATE.format(
+            transcript=transcript, tally_hint=_tally_hint(advice_count, question_count)
+        )
+        return self._call_gemini(prompt, image, log_prefix="respond")
+
+    def _call_gemini(self, prompt_text: str, image: bytes, log_prefix: str) -> JudgeResult:
+        """Shared HTTP-call/parse plumbing behind both `judge()` and
+        `respond()` (ticket #26) -- the only difference between the two is
+        which prompt text is sent; the request shape, error handling, and
+        response parsing are identical.
         """
         body = {
             "contents": [
                 {
                     "parts": [
-                        {"text": JUDGE_PROMPT},
+                        {"text": prompt_text},
                         {
                             "inline_data": {
                                 "mime_type": "image/png",
@@ -207,18 +284,18 @@ class GeminiFlashProvider:
             # found nothing worth saying" were indistinguishable from the
             # Brain's log output, which made ticket #7/#8's "never raises"
             # guarantee indistinguishable from a silently broken provider.
-            logger.warning("judge: request to Gemini failed: %r", exc)
+            logger.warning("%s: request to Gemini failed: %r", log_prefix, exc)
             return JudgeResult(SILENCE, "")
         if response.status_code != 200:
             try:
                 error_body = response.json()
             except Exception:
                 error_body = "<unparseable body>"
-            logger.warning("judge: Gemini returned HTTP %d: %s", response.status_code, error_body)
+            logger.warning("%s: Gemini returned HTTP %d: %s", log_prefix, response.status_code, error_body)
             return JudgeResult(SILENCE, "")
         try:
             response_body = response.json()
         except Exception as exc:
-            logger.warning("judge: could not parse Gemini response body as JSON: %r", exc)
+            logger.warning("%s: could not parse Gemini response body as JSON: %r", log_prefix, exc)
             return JudgeResult(SILENCE, "")
         return parse_judge_response(response_body)

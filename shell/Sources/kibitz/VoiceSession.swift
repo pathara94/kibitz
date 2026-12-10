@@ -1,5 +1,8 @@
 import AVFoundation
 import Foundation
+import KibitzAllowlist
+import KibitzFocus
+import KibitzGlance
 import KibitzIPC
 import KibitzVoice
 import Speech
@@ -19,6 +22,7 @@ import Speech
 final class VoiceSession {
     private let connection: NDJSONConnection
     private let speakingActivity: SpeakingActivity
+    private let allowlist: [AllowlistEntry]
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private let audioEngine = AVAudioEngine()
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -39,9 +43,10 @@ final class VoiceSession {
     /// activates once this is actually hooked up.
     var isLiveMicMode: (() -> Bool)?
 
-    init(connection: NDJSONConnection, speakingActivity: SpeakingActivity) {
+    init(connection: NDJSONConnection, speakingActivity: SpeakingActivity, allowlist: [AllowlistEntry]) {
         self.connection = connection
         self.speakingActivity = speakingActivity
+        self.allowlist = allowlist
     }
 
     /// Serializes every mutation of the state above. The CGEventTap callback
@@ -134,20 +139,43 @@ final class VoiceSession {
 
             guard let finalTranscript, !finalTranscript.isEmpty else { return }
 
+            let isLiveMic = isLiveMicMode?() == true
+
             // Ticket #23: only in live-mic mode -- double-tap/long-press
             // are user-gated, so a transcript arriving there is always
             // genuine user intent regardless of what `Speaker` is doing.
-            if isLiveMicMode?() == true, speakingActivity.shouldSuppressTranscript() {
+            if isLiveMic, speakingActivity.shouldSuppressTranscript() {
                 print("kibitz: discarding live-mic transcript captured while kibitz was speaking: \"\(finalTranscript)\"")
                 return
             }
 
-            let message = UserReplyMessage.build(transcript: finalTranscript)
-            do {
-                try connection.send(message)
-                print("kibitz: sent final transcript to Brain: \"\(finalTranscript)\"")
-            } catch {
-                print("kibitz: failed to send transcript to Brain: \(error)")
+            if isLiveMic {
+                // Ticket #26: live-mic is explicitly out of scope for the
+                // real-response feature below -- unchanged, plain
+                // Cooldown-clearing `user_reply`.
+                let message = UserReplyMessage.build(transcript: finalTranscript)
+                do {
+                    try connection.send(message)
+                    print("kibitz: sent final transcript to Brain: \"\(finalTranscript)\"")
+                } catch {
+                    print("kibitz: failed to send transcript to Brain: \(error)")
+                }
+            } else {
+                // Ticket #26: a deliberate trigger (double-tap/long-press
+                // Fn) asks for a real response instead of just clearing
+                // Cooldown. Capturing a screenshot is `async`, which this
+                // `queue.sync` closure can't be -- fire it off as a
+                // detached `Task` rather than blocking this lock on it.
+                // `connection` is a reference type (safe to use from
+                // another context) and `VoiceSession` isn't `@MainActor`,
+                // but `WindowCapture`/`NSScreen` access is safest done on
+                // the main actor, matching `GlanceScheduler`'s own capture
+                // call.
+                let connection = self.connection
+                let allowlist = self.allowlist
+                Task { @MainActor in
+                    await Self.sendVoiceQuery(transcript: finalTranscript, connection: connection, allowlist: allowlist)
+                }
             }
         }
         // Called outside `queue.sync`: `onFinished` (live-mic mode) calls
@@ -171,6 +199,55 @@ final class VoiceSession {
         queue.sync {
             guard isListening else { return }
             recognitionRequest?.endAudio()
+        }
+    }
+
+    /// Captures a fresh screenshot of the frontmost window (not reused from
+    /// the last ambient glance, which could be stale by the time a reply
+    /// finishes) and sends it with `transcript` as one `voice_query`
+    /// message (ticket #26). A `static` free function, not an instance
+    /// method, so the detached `Task` in `finishListening` doesn't need to
+    /// capture `self` -- it only needs `connection`/`allowlist`, both of
+    /// which are themselves safe to use from any context (`connection`'s
+    /// `send` has its own internal lock, ticket #16; `allowlist` is just
+    /// data).
+    ///
+    /// Code-review finding: this must apply the exact same allowlist gate
+    /// `GlanceScheduler.performGlance` applies before every other capture
+    /// in this app -- without it, a deliberate voice reply asked while a
+    /// non-allowlisted (possibly sensitive) app is frontmost would still
+    /// screenshot and transmit it, silently bypassing the one hard privacy
+    /// boundary this whole app is built around (`docs/design/ipc-protocol.md`:
+    /// "the Shell never captures or sends on `.blocked`"). On a blocked
+    /// context, falls back to a plain `user_reply` (Cooldown-clearing only,
+    /// no screenshot, no response) rather than silently dropping the
+    /// transcript entirely or sending it without a picture -- the allowlist
+    /// is a hard gate, not a quality-of-service knob to route around.
+    @MainActor
+    private static func sendVoiceQuery(
+        transcript: String, connection: NDJSONConnection, allowlist: [AllowlistEntry]
+    ) async {
+        guard let (focus, bundleID) = FocusDetection.currentFocusWithBundleID() else {
+            print("kibitz: voice query: no frontmost app detected, dropping reply")
+            return
+        }
+        let decision = AllowlistMatch.evaluate(focus: focus, allowlist: allowlist)
+        guard CaptureGate.shouldCapture(for: decision) else {
+            print("kibitz: voice query: blocked context, falling back to a plain reply (no screenshot sent)")
+            do {
+                try connection.send(UserReplyMessage.build(transcript: transcript))
+            } catch {
+                print("kibitz: failed to send fallback reply to Brain: \(error)")
+            }
+            return
+        }
+        do {
+            let imageData = try await WindowCapture.captureFocusedWindowPNG(bundleID: bundleID)
+            let message = VoiceQueryMessage.build(transcript: transcript, imageData: imageData)
+            try connection.send(message)
+            print("kibitz: sent voice query (\(imageData.count) bytes image) to Brain: \"\(transcript)\"")
+        } catch {
+            print("kibitz: voice query capture/send failed: \(error)")
         }
     }
 }

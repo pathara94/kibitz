@@ -154,3 +154,99 @@ def test_a_server_error_response_fails_safely_into_silence_without_raising():
     result = provider.judge(image=b"fake-png-bytes")
 
     assert result == JudgeResult("silence", "")
+
+
+def _prompt_text(call):
+    parts = call["json"]["contents"][0]["parts"]
+    return next(p["text"] for p in parts if "text" in p)
+
+
+def test_judge_includes_a_tally_hint_when_advice_and_question_counts_differ():
+    canned_body = _response_body('{"outcome": "SILENCE", "text": ""}')
+    http_post = FakeHttpPost(response=FakeHttpResponse(200, canned_body))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    provider.judge(image=b"fake-png-bytes", advice_count=1, question_count=5)
+
+    prompt = _prompt_text(http_post.calls[0])
+    assert "1 ADVICE and 5 QUESTION" in prompt
+    assert "lean toward ADVICE" in prompt
+
+
+def test_judge_omits_the_tally_hint_when_counts_are_equal():
+    canned_body = _response_body('{"outcome": "SILENCE", "text": ""}')
+    http_post = FakeHttpPost(response=FakeHttpResponse(200, canned_body))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    provider.judge(image=b"fake-png-bytes", advice_count=3, question_count=3)
+
+    prompt = _prompt_text(http_post.calls[0])
+    assert "lean toward" not in prompt
+
+
+# --- Ticket #26: respond() ---
+
+
+def test_respond_parses_a_successful_response_into_the_matching_outcome_and_its_text():
+    canned_body = _response_body('{"outcome": "ADVICE", "text": "try a two-pointer approach"}')
+    http_post = FakeHttpPost(response=FakeHttpResponse(200, canned_body))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    result = provider.respond(image=b"fake-png-bytes", transcript="what should I do here?")
+
+    assert result == JudgeResult("advice", "try a two-pointer approach")
+
+
+def test_respond_includes_the_transcript_in_the_prompt_sent_to_gemini():
+    canned_body = _response_body('{"outcome": "ACKNOWLEDGEMENT", "text": "nice work so far"}')
+    http_post = FakeHttpPost(response=FakeHttpResponse(200, canned_body))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    provider.respond(image=b"fake-png-bytes", transcript="am I on the right track?")
+
+    prompt = _prompt_text(http_post.calls[0])
+    assert "am I on the right track?" in prompt
+    assert "SILENCE" in prompt  # the prompt explicitly forbids it, not that it's absent as a word
+
+
+def test_respond_sends_the_image_base64_encoded_and_the_api_key_in_headers():
+    canned_body = _response_body('{"outcome": "ACKNOWLEDGEMENT", "text": "nice"}')
+    http_post = FakeHttpPost(response=FakeHttpResponse(200, canned_body))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    provider.respond(image=b"fake-png-bytes", transcript="hello?")
+
+    call = http_post.calls[0]
+    assert call["headers"]["x-goog-api-key"] == "test-key"
+    parts = call["json"]["contents"][0]["parts"]
+    image_part = next(p for p in parts if "inline_data" in p)
+    assert base64.b64decode(image_part["inline_data"]["data"]) == b"fake-png-bytes"
+
+
+def test_respond_includes_a_tally_hint_when_counts_differ():
+    canned_body = _response_body('{"outcome": "ACKNOWLEDGEMENT", "text": "nice"}')
+    http_post = FakeHttpPost(response=FakeHttpResponse(200, canned_body))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    provider.respond(image=b"fake-png-bytes", transcript="hello?", advice_count=4, question_count=1)
+
+    prompt = _prompt_text(http_post.calls[0])
+    assert "lean toward QUESTION" in prompt
+
+
+def test_a_network_error_during_respond_fails_safely_into_silence_without_raising():
+    http_post = FakeHttpPost(exception=ConnectionError("network unreachable"))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    result = provider.respond(image=b"fake-png-bytes", transcript="hello?")
+
+    assert result == JudgeResult("silence", "")
+
+
+def test_a_rate_limit_429_response_during_respond_fails_safely_into_silence_without_raising():
+    http_post = FakeHttpPost(response=FakeHttpResponse(429, {"error": "rate limited"}))
+    provider = GeminiFlashProvider(http_post=http_post, api_key="test-key")
+
+    result = provider.respond(image=b"fake-png-bytes", transcript="hello?")
+
+    assert result == JudgeResult("silence", "")

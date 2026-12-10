@@ -1,10 +1,23 @@
 from typing import NamedTuple
 
 SILENCE = "silence"
+ACKNOWLEDGEMENT = "acknowledgement"
+ADVICE = "advice"
+QUESTION = "question"
 
 COOLDOWN_DURATION_SECONDS = 600.0  # ~10 minutes, per kibitz-v0-spec.md Cadence defaults
 GLANCE_INTERVAL_MIN_SECONDS = 120.0  # ~2 minutes
 GLANCE_INTERVAL_MAX_SECONDS = 480.0  # ~8 minutes
+
+# Ticket #26: a provider error during `respond()` fails safely into
+# `JudgeResult(SILENCE, "")` -- the same fail-safe `judge()` already uses --
+# but unlike `on_glance`, `on_voice_query` can't just drop it: the user
+# asked something and is waiting, so silence here would reproduce the exact
+# disappointment that motivated this feature. `respond()`'s prompt is
+# instructed to never return SILENCE on a real success, so seeing it here
+# is itself the error signal; this fixed, non-model-generated phrase is
+# substituted instead.
+VOICE_QUERY_ERROR_FALLBACK_TEXT = "Hmm, having trouble right now."
 
 
 class JudgeResult(NamedTuple):
@@ -52,15 +65,69 @@ class JudgeLoop:
         # end time from the *current* duration), rather than only affecting
         # a Cooldown entered later.
         self._cooldown_started_at = None
+        # Ticket #26: a lightweight per-connection tally (two integers, not
+        # conversation content/history) spanning both `on_glance` and
+        # `on_voice_query`, fed into every provider call as a steering hint
+        # so the two don't drift toward one outcome dominating the other.
+        # Resets with the rest of this object on reconnect, matching
+        # Cooldown's own per-connection scoping -- no persistence across
+        # restarts for v0.
+        self._advice_count = 0
+        self._question_count = 0
 
     def on_glance(self, image) -> None:
         if self.in_cooldown():
             return
-        result = self._provider.judge(image)
+        result = self._provider.judge(
+            image, advice_count=self._advice_count, question_count=self._question_count
+        )
         if result.outcome == SILENCE:
             return
+        self._record_outcome(result.outcome)
         self._transport.send({"type": "speak", "outcome": result.outcome, "text": result.text})
         self._cooldown_started_at = self._clock.now()
+
+    def on_voice_query(self, image, transcript: str) -> None:
+        """A deliberate voice reply (double-tap/long-press Fn, ticket #26)
+        that expects a real response, not just Cooldown-clearing -- unlike
+        `on_glance`, never gated by `in_cooldown()`: the user explicitly
+        asked something and is owed an answer regardless of whether an
+        unrelated ambient Cooldown happens to be running. Also clears any
+        such Cooldown immediately (same as the old `on_reply`), since
+        deliberately engaging with kibitz is exactly the kind of "the user
+        is back" signal Cooldown exists to wait for.
+
+        Live-mic mode is explicitly out of scope (per the ticket) and keeps
+        sending the old `user_reply` -> `on_reply` path unchanged -- this
+        method is only ever reached via the Shell's new `voice_query`
+        message, which only double-tap/long-press Fn send.
+        """
+        self._cooldown_started_at = None
+        result = self._provider.respond(
+            image, transcript, advice_count=self._advice_count, question_count=self._question_count
+        )
+        if result.outcome == SILENCE:
+            # `respond()`'s prompt never returns SILENCE on a real success
+            # (see VOICE_QUERY_ERROR_FALLBACK_TEXT's doc comment) -- seeing
+            # it here means the underlying call failed, not that there was
+            # genuinely nothing to say.
+            self._transport.send(
+                {"type": "speak", "outcome": ACKNOWLEDGEMENT, "text": VOICE_QUERY_ERROR_FALLBACK_TEXT}
+            )
+            return
+        self._record_outcome(result.outcome)
+        self._transport.send({"type": "speak", "outcome": result.outcome, "text": result.text})
+        # Only a real substantive answer starts a fresh Cooldown -- a plain
+        # acknowledgement is filler, not a real exchange, and shouldn't buy
+        # the same silence penalty a real answer would (ticket #26).
+        if result.outcome in (ADVICE, QUESTION):
+            self._cooldown_started_at = self._clock.now()
+
+    def _record_outcome(self, outcome: str) -> None:
+        if outcome == ADVICE:
+            self._advice_count += 1
+        elif outcome == QUESTION:
+            self._question_count += 1
 
     def on_reply(self) -> None:
         self._cooldown_started_at = None

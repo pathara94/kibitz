@@ -73,7 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         print("kibitz: connected to Brain")
 
         setUpGlanceLoop(connection: connection, allowlist: allowlist, sharedSettings: sharedSettings)
-        setUpVoiceInput(connection: connection, sharedSettings: sharedSettings)
+        setUpVoiceInput(connection: connection, allowlist: allowlist, sharedSettings: sharedSettings)
 
         print("kibitz: watching focus, glancing per the configured cadence while an allowlisted context is focused")
     }
@@ -101,8 +101,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.scheduler = scheduler
     }
 
-    private func setUpVoiceInput(connection: NDJSONConnection, sharedSettings: SharedSettings) {
-        let voiceSession = VoiceSession(connection: connection, speakingActivity: speakingActivity)
+    private func setUpVoiceInput(connection: NDJSONConnection, allowlist: [AllowlistEntry], sharedSettings: SharedSettings) {
+        let voiceSession = VoiceSession(connection: connection, speakingActivity: speakingActivity, allowlist: allowlist)
         self.voiceSession = voiceSession
 
         let micController = MicActivationController(

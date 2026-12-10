@@ -23,9 +23,14 @@ class FakeProvider:
     def __init__(self, outcome, text=""):
         self._result = JudgeResult(outcome, text)
         self.judge_calls = 0
+        self.respond_calls = 0
 
-    def judge(self, image):
+    def judge(self, image, advice_count=0, question_count=0):
         self.judge_calls += 1
+        return self._result
+
+    def respond(self, image, transcript, advice_count=0, question_count=0):
+        self.respond_calls += 1
         return self._result
 
 
@@ -188,6 +193,43 @@ def test_a_glance_flows_through_a_real_judge_loop_and_speaks_the_judged_outcome(
 
     thread.join(timeout=2)
     assert reply == {"type": "speak", "outcome": "advice", "text": "try memoizing this"}
+
+
+def test_a_voice_query_flows_through_a_real_judge_loop_and_speaks_the_response():
+    """Ticket #26: a `voice_query` message really is handed to
+    `JudgeLoop.on_voice_query` (not `on_glance`/`on_reply`) -- its response
+    comes back as a real `speak` message, and (unlike a glance) it is never
+    blocked by an active Cooldown.
+    """
+    path = _socket_path()
+    server = BrainServer(path)
+    provider = FakeProvider("advice", "try a two-pointer approach")
+    clock = FakeClock(now=1000.0)
+
+    def serve_two():
+        conn = server.accept()
+        judge_loop = JudgeLoop(provider, conn, clock, random.Random())
+        judge_loop._cooldown_started_at = 1000.0  # simulate an active Cooldown
+        handle_one_message(conn, judge_loop)  # voice_query: must not be blocked by it
+
+    thread = threading.Thread(target=serve_two)
+    thread.start()
+
+    client_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client_sock.connect(path)
+    client = NDJSONConnection(client_sock)
+    client.send(
+        {
+            "type": "voice_query",
+            "transcript": "what should I do here?",
+            "image_base64": base64.b64encode(b"\xde\xad\xbe\xef").decode(),
+        }
+    )
+    reply = client.receive()
+
+    thread.join(timeout=2)
+    assert reply == {"type": "speak", "outcome": "advice", "text": "try a two-pointer approach"}
+    assert provider.respond_calls == 1
 
 
 def test_cooldown_persists_across_multiple_glances_on_one_connection():
