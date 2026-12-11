@@ -12,10 +12,13 @@ import KibitzIcon
 ///
 /// The fox's own fill colors are fixed regardless of `badge` -- only the
 /// small badge drawn on top changes with allowed/blocked state, per the
-/// ticket's "fox's own coloring does not change" requirement. The badge
-/// itself reuses the existing checkmark-shield/xmark-shield SF Symbols
-/// as-is (same symbol names/colors `FloatingIconController` used
-/// before), just resized/repositioned via `BadgeLayout`.
+/// ticket's "fox's own coloring does not change" requirement. The blocked
+/// badge reuses the pre-#22 xmark-shield SF Symbol as-is (same symbol
+/// name/color `FloatingIconController` used before); the allowed badge
+/// was switched from the pre-#22 checkmark-shield to a green binocular
+/// (`binoculars.fill`, ticket #29) -- thematically, "allowed" means
+/// kibitz is actively watching. Both are just resized/repositioned via
+/// `BadgeLayout`.
 enum FoxIconRenderer {
     private static let furColor = NSColor(calibratedRed: 0.90, green: 0.47, blue: 0.14, alpha: 1.0)
     private static let darkFurColor = NSColor(calibratedRed: 0.72, green: 0.34, blue: 0.10, alpha: 1.0)
@@ -91,7 +94,12 @@ enum FoxIconRenderer {
     /// `draw(in:)` already scales an image to whatever rect it's given,
     /// so caching at the symbol's native size is fine regardless of the
     /// icon's own size.
-    private static let tintedAllowedBadge = tintedBadge(symbolName: "checkmark.shield.fill", color: .systemGreen)
+    // Ticket #29: green binocular, not the pre-#22 checkmark-shield --
+    // "allowed" means kibitz is actively watching/glancing, which a
+    // binocular communicates more directly than a generic checkmark.
+    // Verified at the real badge size (~18.5x18.5pt): renders clearly and
+    // stays visually distinct from the blocked badge's shield shape below.
+    private static let tintedAllowedBadge = tintedBadge(symbolName: "binoculars.fill", color: .systemGreen)
     private static let tintedBlockedBadge = tintedBadge(symbolName: "xmark.shield.fill", color: .systemRed)
 
     private static func drawBadge(in rect: NSRect, badge: IconCategory) {

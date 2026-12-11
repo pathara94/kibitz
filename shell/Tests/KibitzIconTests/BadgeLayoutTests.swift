@@ -3,10 +3,11 @@ import XCTest
 @testable import KibitzIcon
 
 /// Ticket #22: pure placement for the floating icon's secondary allowed/
-/// blocked badge (the existing checkmark-shield/xmark-shield imagery,
-/// reused as-is -- see `FoxIconRenderer`, Sources/kibitz, for where it's
-/// actually drawn). Tests here only cover the badge's size/position math;
-/// which image is drawn into that rect is untested AppKit glue.
+/// blocked badge (see `FoxIconRenderer`, Sources/kibitz, for where it's
+/// actually drawn -- a green binocular for allowed as of ticket #29, the
+/// pre-#22 red xmark-shield for blocked). Tests here only cover the
+/// badge's size/position math; which image is drawn into that rect is
+/// untested AppKit glue.
 final class BadgeLayoutTests: XCTestCase {
     func testTheBadgeIsVisiblySmallerThanTheIcon() {
         let iconSize = CGSize(width: 44, height: 44)

@@ -1,10 +1,12 @@
 import CoreGraphics
 
 /// Ticket #22: pure placement for the floating icon's secondary allowed/
-/// blocked badge. The badge reuses the existing checkmark-shield/
-/// xmark-shield imagery as-is (see `IconCategory`/`FloatingIconController`)
-/// -- only its size and position relative to the fox icon are new, so
-/// this is deliberately just layout math, not a rendering concern.
+/// blocked badge (see `IconCategory`/`FloatingIconController`) -- only its
+/// size and position relative to the fox icon are this type's concern, so
+/// this is deliberately just layout math, not a rendering concern. Which
+/// image is drawn into the frame (a green binocular for allowed as of
+/// ticket #29, the pre-#22 red xmark-shield for blocked) lives in
+/// `FoxIconRenderer` and doesn't affect this layout math.
 public enum BadgeLayout {
     /// The badge's size as a fraction of the icon's own size -- comfortably
     /// under half, so it reads as a small accent rather than competing
