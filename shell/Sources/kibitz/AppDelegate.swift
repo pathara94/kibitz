@@ -146,6 +146,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             double-tap-Fn CGEventTap. Grant it in System Settings -> Privacy & \
             Security -> Accessibility, then relaunch.
             """)
+            // Ticket #27: the print above is the only sign of this during
+            // real use -- nobody watches the terminal while actually using
+            // kibitz, they're looking at the floating icon/chat bubble.
+            // Surface it there too, so "voice input isn't working" has a
+            // visible explanation instead of only a silent, permanently-
+            // disabled `FnKeyEventTap` for the rest of this session.
+            chatBubblePanel?.showStartupWarning(VoiceInputStartupWarning.text)
             return
         }
 
@@ -174,6 +181,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             print("kibitz: watching for Fn key activity; mic-activation mode: \(micController.mode)")
         } else {
             print("kibitz: could not create the Fn-key CGEventTap (check Accessibility permission)")
+            // Ticket #27: same rationale as the `AXIsProcessTrusted` guard
+            // above -- `start` can still fail here even when that check
+            // passed (e.g. a TCC grant invalidated by a code-signature
+            // change since, per #20's note on `bin/kibitz` rebuilding the
+            // binary on every launch), so this path needs the same visible
+            // surfacing, not just the print.
+            chatBubblePanel?.showStartupWarning(VoiceInputStartupWarning.text)
         }
     }
 }

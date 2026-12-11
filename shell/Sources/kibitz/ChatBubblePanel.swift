@@ -215,4 +215,22 @@ final class ChatBubblePanel {
         label.stringValue = LiveTranscriptDisplay.text(for: transcript)
         panel.orderFrontRegardless()
     }
+
+    /// Shows a one-time, fixed-text startup warning (ticket #27) -- e.g.
+    /// `VoiceInputStartupWarning.text` when `FnKeyEventTap` couldn't be
+    /// started. Deliberately takes a plain `String` rather than going
+    /// through `show(_:)`'s `ChatBubbleMessage`: that type's `outcome`
+    /// field is Judge-taxonomy-specific (silence/acknowledgement/advice/
+    /// question, per GLOSSARY.md), and a startup warning is a local
+    /// Shell-side condition the Brain never sees or produces, not a judged
+    /// outcome. Same normal, full-weight treatment as `show`, since this
+    /// names a real, actionable problem rather than passive filler.
+    func showStartupWarning(_ text: String) {
+        reposition()
+        bubbleView.fillColor = Self.normalFillColor
+        label.alphaValue = 1.0
+        label.font = Self.normalFont
+        label.stringValue = text
+        panel.orderFrontRegardless()
+    }
 }
