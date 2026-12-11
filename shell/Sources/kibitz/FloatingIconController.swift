@@ -126,6 +126,15 @@ final class FloatingIconController {
         panel.frame
     }
 
+    /// Whether the icon's current state is `allowed` (ticket #28) --
+    /// read live by `CountdownController` to decide whether the glance
+    /// countdown should be visible at all: showing a countdown to a
+    /// glance that's just going to be silently skipped while blocked
+    /// would be misleading.
+    var isAllowed: Bool {
+        currentBadge == .allowed
+    }
+
     /// Ticks the fox's animation state at ~30fps and re-renders the
     /// button's image. A separate, faster timer from the focus-polling
     /// one in `startPolling`, since the idle loop (blink/wag/bob) must

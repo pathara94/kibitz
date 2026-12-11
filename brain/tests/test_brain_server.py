@@ -230,10 +230,18 @@ def test_a_voice_query_flows_through_a_real_judge_loop_and_speaks_the_response()
             "image_base64": base64.b64encode(b"\xde\xad\xbe\xef").decode(),
         }
     )
+    # ticket #28: on_voice_query clears the pre-existing (simulated, above)
+    # Cooldown *first* -- since it was active, that announces cooldown_ended
+    # before anything else; then the advice outcome itself announces a
+    # fresh cooldown_started after the speak message.
+    cooldown_ended = client.receive()
     reply = client.receive()
+    cooldown_started = client.receive()
 
     thread.join(timeout=2)
+    assert cooldown_ended == {"type": "cooldown_ended"}
     assert reply == {"type": "speak", "outcome": "advice", "text": "try a two-pointer approach"}
+    assert cooldown_started == {"type": "cooldown_started", "duration_seconds": 600.0}
     assert provider.respond_calls == 1
 
 
@@ -294,11 +302,16 @@ def test_cooldown_persists_across_multiple_glances_on_one_connection():
     client = NDJSONConnection(client_sock)
     client.send(_glance_message())
     first_reply = client.receive()
+    # advice also announces cooldown_started (ticket #28) -- read it too,
+    # before the trailing-data check below, or it would be mistaken for
+    # an unexpected second reply.
+    first_cooldown_message = client.receive()
     client.send(_glance_message())
 
     thread.join(timeout=2)
 
     assert first_reply == {"type": "speak", "outcome": "advice", "text": "take a short break"}
+    assert first_cooldown_message == {"type": "cooldown_started", "duration_seconds": 600.0}
     # The provider was only ever consulted once: the second glance was
     # dropped by JudgeLoop.on_glance's cooldown check before calling
     # provider.judge at all -- proof the same stateful JudgeLoop handled
@@ -346,14 +359,20 @@ def test_user_reply_during_cooldown_clears_it_and_lets_the_next_glance_through(c
     client = NDJSONConnection(client_sock)
     client.send(_glance_message())
     first_reply = client.receive()
+    first_cooldown_started = client.receive()  # ticket #28: advice also announces this
     client.send({"type": "user_reply", "transcript": "sure, let's try that"})
+    cooldown_ended = client.receive()  # ticket #28: the reply clears an *active* Cooldown early
     client.send(_glance_message())
     second_reply = client.receive()
+    second_cooldown_started = client.receive()
 
     thread.join(timeout=2)
 
     assert first_reply == {"type": "speak", "outcome": "advice", "text": "take a short break"}
+    assert first_cooldown_started == {"type": "cooldown_started", "duration_seconds": 600.0}
+    assert cooldown_ended == {"type": "cooldown_ended"}
     assert second_reply == {"type": "speak", "outcome": "advice", "text": "take a short break"}
+    assert second_cooldown_started == {"type": "cooldown_started", "duration_seconds": 600.0}
     assert provider.judge_calls == 2
     assert any("user_reply" in record.message for record in caplog.records)
 
@@ -390,15 +409,19 @@ def test_settings_update_changes_cooldown_duration_on_the_live_judge_loop(caplog
     client = NDJSONConnection(client_sock)
     client.send(_glance_message())
     first_reply = client.receive()
+    first_cooldown_started = client.receive()  # ticket #28: advice also announces this, at the OLD duration
     client.send({"type": "settings_update", "cooldown_duration_seconds": 5.0})
     clock.advance(10.0)
     client.send(_glance_message())
     second_reply = client.receive()
+    second_cooldown_started = client.receive()  # announced at the NEW (live) duration this time
 
     thread.join(timeout=2)
 
     assert first_reply == {"type": "speak", "outcome": "advice", "text": "take a short break"}
+    assert first_cooldown_started == {"type": "cooldown_started", "duration_seconds": 600.0}
     assert second_reply == {"type": "speak", "outcome": "advice", "text": "take a short break"}
+    assert second_cooldown_started == {"type": "cooldown_started", "duration_seconds": 5.0}
     assert provider.judge_calls == 2
     assert any("settings_update" in record.message for record in caplog.records)
 

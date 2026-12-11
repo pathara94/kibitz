@@ -100,7 +100,7 @@ class JudgeLoop:
             return
         self._record_outcome(result.outcome)
         self._transport.send({"type": "speak", "outcome": result.outcome, "text": result.text})
-        self._cooldown_started_at = self._clock.now()
+        self._start_cooldown()
 
     def _maybe_send_ambient_filler(self, image) -> None:
         """Ticket #19: on an otherwise-true-silence glance, shows a brief,
@@ -133,7 +133,7 @@ class JudgeLoop:
         a deliberate Fn press is the same "the user is back" signal
         Cooldown exists to wait for, whether or not they said anything.
         """
-        self._cooldown_started_at = None
+        self._clear_cooldown()
         result = self._provider.check_in(image)
         if result.outcome == SILENCE:
             return  # provider error -- fail safe into nothing; filler tier, not a direct answer owed.
@@ -154,7 +154,7 @@ class JudgeLoop:
         method is only ever reached via the Shell's new `voice_query`
         message, which only double-tap/long-press Fn send.
         """
-        self._cooldown_started_at = None
+        self._clear_cooldown()
         result = self._provider.respond(
             image, transcript, advice_count=self._advice_count, question_count=self._question_count
         )
@@ -173,7 +173,7 @@ class JudgeLoop:
         # acknowledgement is filler, not a real exchange, and shouldn't buy
         # the same silence penalty a real answer would (ticket #26).
         if result.outcome in (ADVICE, QUESTION):
-            self._cooldown_started_at = self._clock.now()
+            self._start_cooldown()
 
     def _record_outcome(self, outcome: str) -> None:
         if outcome == ADVICE:
@@ -182,7 +182,32 @@ class JudgeLoop:
             self._question_count += 1
 
     def on_reply(self) -> None:
+        self._clear_cooldown()
+
+    def _start_cooldown(self) -> None:
+        """Enters Cooldown and announces it (ticket #28) -- `duration_seconds`
+        is the *current* duration (which `settings_update` may have already
+        changed), so the Shell always gets an accurate starting point to
+        count down from, even if the duration was changed before this
+        particular Cooldown began.
+        """
+        self._cooldown_started_at = self._clock.now()
+        self._transport.send({"type": "cooldown_started", "duration_seconds": self._cooldown_duration_seconds})
+
+    def _clear_cooldown(self) -> None:
+        """Clears Cooldown, announcing `cooldown_ended` (ticket #28) only if
+        one was actually active -- a natural, uninterrupted timeout needs
+        no such message (the Shell can already tell that on its own from
+        the duration `cooldown_started` gave it), so this only covers the
+        *early* clear case: a reply or deliberate Fn press arriving before
+        Cooldown would have expired on its own. Calling this when nothing
+        was active (the common case -- most replies/check-ins arrive
+        outside any Cooldown) is a silent no-op, not a spurious message.
+        """
+        was_active = self.in_cooldown()
         self._cooldown_started_at = None
+        if was_active:
+            self._transport.send({"type": "cooldown_ended"})
 
     def set_cooldown_duration_seconds(self, cooldown_duration_seconds: float) -> None:
         """Changes the cooldown duration used by `in_cooldown`/`on_glance`

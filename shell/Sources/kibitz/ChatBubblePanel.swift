@@ -149,14 +149,15 @@ final class ChatBubblePanel {
     /// after a drag (#14) that happened since the last message.
     private func reposition() {
         let iconFrame = iconFrameProvider()
-        // Code-review finding: `NSScreen.main` is whichever screen is
-        // currently receiving keyboard events, not necessarily the one
-        // the (draggable, #14) icon actually sits on -- on a multi-
-        // monitor setup those can differ, which would clamp/anchor the
-        // bubble against the wrong screen's bounds. Find the screen the
-        // icon's frame actually intersects instead, same pattern already
-        // used for this exact problem in `KibitzGlance/WindowCapture.swift`.
-        let screenFrame = (NSScreen.screens.first { $0.frame.intersects(iconFrame) } ?? NSScreen.main)?.visibleFrame ?? .zero
+        // Code-review finding (ticket #21): `NSScreen.main` is whichever
+        // screen is currently receiving keyboard events, not necessarily
+        // the one the (draggable, #14) icon actually sits on -- on a
+        // multi-monitor setup those can differ, which would clamp/anchor
+        // the bubble against the wrong screen's bounds. `ScreenLookup`
+        // finds the screen the icon's frame actually intersects instead
+        // (shared with `CountdownLabelPanel`, ticket #28, which has the
+        // exact same need).
+        let screenFrame = ScreenLookup.visibleFrame(containing: iconFrame)
         let anchor = ChatBubbleAnchoring.anchor(
             iconFrame: iconFrame, bubbleSize: size, screenFrame: screenFrame
         )

@@ -15,7 +15,10 @@ import KibitzIPC
 /// judged outcome (Cooldown-suppression for this one is entirely Brain-
 /// side already: the automatic path only ever sends it when Cooldown
 /// isn't active, and the on-demand path deliberately ignores Cooldown
-/// the same way a deliberate reply does). Any other message type is
+/// the same way a deliberate reply does). On a `cooldown_started`/
+/// `cooldown_ended` message (ticket #28), forwards it to `onCooldownStatus`
+/// -- never touches the chat bubble or `Speaker` at all, since these only
+/// drive the floating icon's countdown label. Any other message type is
 /// ignored, per ticket #8's scope (a future type, e.g. `provider_status`,
 /// may get its own handling later).
 final class ReplyListener {
@@ -23,12 +26,20 @@ final class ReplyListener {
     private let chatState: ChatBubbleState
     private let panel: ChatBubblePanel
     private let speaker: Speaker
+    private let onCooldownStatus: (CooldownStatusMessage) -> Void
 
-    init(connection: NDJSONConnection, chatState: ChatBubbleState, panel: ChatBubblePanel, speaker: Speaker) {
+    init(
+        connection: NDJSONConnection,
+        chatState: ChatBubbleState,
+        panel: ChatBubblePanel,
+        speaker: Speaker,
+        onCooldownStatus: @escaping (CooldownStatusMessage) -> Void
+    ) {
         self.connection = connection
         self.chatState = chatState
         self.panel = panel
         self.speaker = speaker
+        self.onCooldownStatus = onCooldownStatus
     }
 
     func start() {
@@ -73,6 +84,16 @@ final class ReplyListener {
                 let panel = self.panel
                 Task { @MainActor in
                     panel.showAmbientCheckIn(ambientMessage)
+                }
+                continue
+            }
+            // Ticket #28: `cooldown_started`/`cooldown_ended` -- drives
+            // the floating icon's countdown label only, never the chat
+            // bubble/Speaker.
+            if let cooldownStatus = CooldownStatusContent.decide(from: message) {
+                let onCooldownStatus = self.onCooldownStatus
+                Task { @MainActor in
+                    onCooldownStatus(cooldownStatus)
                 }
             }
         }

@@ -27,6 +27,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var listener: ReplyListener?
     private var chatBubblePanel: ChatBubblePanel?
     private var speaker: Speaker?
+    private var countdownLabelPanel: CountdownLabelPanel?
+    private var countdownController: CountdownController?
     private var voiceSession: VoiceSession?
     private var micController: MicActivationController?
     private var fnKeyEventTap: FnKeyEventTap?
@@ -96,13 +98,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let speaker = Speaker(speakingActivity: speakingActivity)
         self.speaker = speaker
 
-        let listener = ReplyListener(connection: connection, chatState: chatState, panel: panel, speaker: speaker)
+        let scheduler = GlanceScheduler(connection: connection, allowlist: allowlist, sharedSettings: sharedSettings)
+        self.scheduler = scheduler
+
+        // Ticket #28: the visible countdown label beside the floating
+        // icon. Needs `scheduler` (for the glance half) and `sharedSettings`
+        // (to recompute the Cooldown half live), so it's built after both
+        // exist but before `listener`, which needs to forward
+        // `cooldown_started`/`cooldown_ended` into it.
+        let countdownLabelPanel = CountdownLabelPanel(iconFrameProvider: { [weak self] in self?.floatingIcon?.currentFrame ?? .zero })
+        self.countdownLabelPanel = countdownLabelPanel
+        let countdownController = CountdownController(
+            labelPanel: countdownLabelPanel,
+            glanceScheduler: scheduler,
+            sharedSettings: sharedSettings,
+            isAllowedProvider: { [weak self] in self?.floatingIcon?.isAllowed ?? false }
+        )
+        self.countdownController = countdownController
+        countdownController.start()
+
+        let listener = ReplyListener(
+            connection: connection,
+            chatState: chatState,
+            panel: panel,
+            speaker: speaker,
+            onCooldownStatus: { [weak countdownController] status in
+                countdownController?.handle(status)
+            }
+        )
         listener.start()
         self.listener = listener
 
-        let scheduler = GlanceScheduler(connection: connection, allowlist: allowlist, sharedSettings: sharedSettings)
         scheduler.start()
-        self.scheduler = scheduler
     }
 
     private func setUpVoiceInput(connection: NDJSONConnection, allowlist: [AllowlistEntry], sharedSettings: SharedSettings) {

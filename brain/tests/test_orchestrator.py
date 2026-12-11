@@ -74,8 +74,11 @@ def test_an_acknowledgement_judgement_speaks_that_outcome_and_its_text():
 
     loop.on_glance(image="screenshot")
 
+    # Ticket #28: any non-silence outcome also announces cooldown_started
+    # (see the dedicated tests below for that announcement's own details).
     assert transport.sent == [
-        {"type": "speak", "outcome": "acknowledgement", "text": "nice work on that refactor"}
+        {"type": "speak", "outcome": "acknowledgement", "text": "nice work on that refactor"},
+        {"type": "cooldown_started", "duration_seconds": 600.0},
     ]
 
 
@@ -86,7 +89,10 @@ def test_an_advice_judgement_speaks_that_outcome_and_its_text():
 
     loop.on_glance(image="screenshot")
 
-    assert transport.sent == [{"type": "speak", "outcome": "advice", "text": "try memoizing this"}]
+    assert transport.sent == [
+        {"type": "speak", "outcome": "advice", "text": "try memoizing this"},
+        {"type": "cooldown_started", "duration_seconds": 600.0},
+    ]
 
 
 def test_a_question_judgement_speaks_that_outcome_and_its_text():
@@ -97,7 +103,8 @@ def test_a_question_judgement_speaks_that_outcome_and_its_text():
     loop.on_glance(image="screenshot")
 
     assert transport.sent == [
-        {"type": "speak", "outcome": "question", "text": "what's the time complexity here?"}
+        {"type": "speak", "outcome": "question", "text": "what's the time complexity here?"},
+        {"type": "cooldown_started", "duration_seconds": 600.0},
     ]
 
 
@@ -111,7 +118,10 @@ def test_a_non_silence_outcome_enters_cooldown_that_drops_the_next_glance():
     loop.on_glance(image="screenshot")  # should be silently dropped
 
     assert provider.judge_calls == 1
-    assert transport.sent == [{"type": "speak", "outcome": "advice", "text": "take a short break"}]
+    assert transport.sent == [
+        {"type": "speak", "outcome": "advice", "text": "take a short break"},
+        {"type": "cooldown_started", "duration_seconds": 600.0},
+    ]
 
 
 def test_in_cooldown_reflects_whether_a_reply_or_timeout_is_still_pending():
@@ -220,6 +230,85 @@ def test_a_reply_clears_cooldown_immediately_regardless_of_time_remaining():
     assert provider.judge_calls == 2
 
 
+# --- Ticket #28: cooldown_started / cooldown_ended announcements ---
+
+
+def test_cooldown_started_announces_the_duration_actually_in_effect():
+    provider = FakeProvider("advice", "take a short break")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(now=1000.0), FakeRng(0), cooldown_duration_seconds=45.0)
+
+    loop.on_glance(image="screenshot")
+
+    assert transport.sent[-1] == {"type": "cooldown_started", "duration_seconds": 45.0}
+
+
+def test_cooldown_started_reflects_a_duration_changed_before_this_cooldown_began():
+    # Catches a stale/frozen duration being announced: `settings_update`
+    # (ticket #13) can change the duration at any time, and the very next
+    # Cooldown entered afterward must announce the *new* value, not the
+    # one `JudgeLoop` was originally constructed with.
+    provider = FakeProvider("advice", "take a short break")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(now=1000.0), FakeRng(0), cooldown_duration_seconds=600.0)
+
+    loop.set_cooldown_duration_seconds(30.0)
+    loop.on_glance(image="screenshot")
+
+    assert transport.sent[-1] == {"type": "cooldown_started", "duration_seconds": 30.0}
+
+
+def test_a_reply_outside_an_active_cooldown_sends_no_cooldown_ended_message():
+    # The common case -- most replies arrive with nothing active -- must
+    # not produce a confusing "cooldown ended" when nothing was happening.
+    provider = FakeProvider("silence")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(now=1000.0), FakeRng(0))
+
+    loop.on_reply()
+
+    assert transport.sent == []
+
+
+def test_a_reply_during_an_active_cooldown_sends_cooldown_ended():
+    provider = FakeProvider("advice", "take a short break")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(now=1000.0), FakeRng(0))
+
+    loop.on_glance(image="screenshot")  # advice -> cooldown_started
+    loop.on_reply()
+
+    assert transport.sent[-1] == {"type": "cooldown_ended"}
+
+
+def test_on_voice_query_sends_no_cooldown_ended_when_nothing_was_active():
+    provider = FakeProvider("acknowledgement", "looking good")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(now=1000.0), FakeRng(0))
+
+    loop.on_voice_query(image="screenshot", transcript="how am I doing?")
+
+    # acknowledgement doesn't start a new Cooldown either, so nothing at
+    # all should be sent beyond the speak message itself.
+    assert transport.sent == [{"type": "speak", "outcome": "acknowledgement", "text": "looking good"}]
+
+
+def test_on_check_in_request_sends_cooldown_ended_only_when_a_cooldown_was_active():
+    provider = FakeProvider("advice", "take a short break", check_in_outcome="acknowledgement", check_in_text="still with you")
+    transport = FakeTransport()
+    loop = JudgeLoop(provider, transport, FakeClock(now=1000.0), FakeRng(0))
+
+    loop.on_glance(image="screenshot")  # advice -> speak, cooldown_started
+    loop.on_check_in_request(image="screenshot")  # clears it -> cooldown_ended, then ambient_check_in
+
+    assert transport.sent == [
+        {"type": "speak", "outcome": "advice", "text": "take a short break"},
+        {"type": "cooldown_started", "duration_seconds": 600.0},
+        {"type": "cooldown_ended"},
+        {"type": "ambient_check_in", "text": "still with you"},
+    ]
+
+
 # --- Ticket #26: on_voice_query ---
 
 
@@ -230,7 +319,10 @@ def test_on_voice_query_sends_the_providers_outcome_and_text():
 
     loop.on_voice_query(image="screenshot", transcript="what should I do here?")
 
-    assert transport.sent == [{"type": "speak", "outcome": "advice", "text": "try a hash map here"}]
+    assert transport.sent == [
+        {"type": "speak", "outcome": "advice", "text": "try a hash map here"},
+        {"type": "cooldown_started", "duration_seconds": 600.0},
+    ]
     assert provider.respond_calls == 1
     assert provider.respond_call_args[0][:2] == ("screenshot", "what should I do here?")
 
@@ -247,7 +339,14 @@ def test_on_voice_query_is_never_blocked_by_an_active_cooldown():
     loop.on_voice_query(image="screenshot", transcript="hello?")
 
     assert provider.respond_calls == 1
-    assert transport.sent[-1] == {"type": "speak", "outcome": "advice", "text": "take a short break"}
+    # The pre-existing Cooldown is cleared (ending it, since it was active)
+    # before the new speak+cooldown_started pair for this reply's own
+    # advice outcome -- see the dedicated cooldown_started/_ended tests
+    # below for that sequencing in isolation.
+    assert transport.sent[-2:] == [
+        {"type": "speak", "outcome": "advice", "text": "take a short break"},
+        {"type": "cooldown_started", "duration_seconds": 600.0},
+    ]
 
 
 def test_on_voice_query_clears_any_pre_existing_cooldown():
@@ -407,7 +506,10 @@ def test_a_non_silence_glance_never_triggers_the_ambient_filler():
 
     loop.on_glance(image="screenshot")
 
-    assert transport.sent == [{"type": "speak", "outcome": "advice", "text": "try this"}]
+    assert transport.sent == [
+        {"type": "speak", "outcome": "advice", "text": "try this"},
+        {"type": "cooldown_started", "duration_seconds": 600.0},
+    ]
     assert provider.check_in_calls == 0
 
 

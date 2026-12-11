@@ -30,6 +30,15 @@ final class GlanceScheduler {
     /// retried on the next cycle rather than given up on.
     private var cooldownDurationChangeDetector = ChangeDetector<Double>()
 
+    /// Ticket #28: when the current timer is due to fire next -- set
+    /// every time `scheduleNext()` schedules one, read by
+    /// `secondsUntilNextGlance` for the visible countdown label. A plain
+    /// `Date`, not injected-clock state like the Brain's `JudgeLoop` uses:
+    /// this is real-wall-clock OS/UI glue (consistent with
+    /// `FloatingIconController`'s own direct `Date()` use for its
+    /// animation timing), not something under test here.
+    private var nextFireAt: Date?
+
     init(connection: NDJSONConnection, allowlist: [AllowlistEntry], sharedSettings: SharedSettings) {
         self.connection = connection
         self.allowlist = allowlist
@@ -38,6 +47,14 @@ final class GlanceScheduler {
 
     func start() {
         scheduleNext()
+    }
+
+    /// Whole seconds remaining until the next glance timer fires, for
+    /// `CountdownController`'s visible "Glance in N sec" label (ticket
+    /// #28). `nil` only before `start()` has ever scheduled anything.
+    var secondsUntilNextGlance: Int? {
+        guard let nextFireAt else { return nil }
+        return Int(ceil(nextFireAt.timeIntervalSinceNow))
     }
 
     private func scheduleNext() {
@@ -49,6 +66,7 @@ final class GlanceScheduler {
         sendSettingsUpdateIfChanged(settings)
 
         let interval = Double.random(in: settings.glanceIntervalMinSeconds...settings.glanceIntervalMaxSeconds)
+        nextFireAt = Date().addingTimeInterval(interval)
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             // Timer's closure isn't statically known to the compiler to run
             // on the main actor (even though it always does here, since
